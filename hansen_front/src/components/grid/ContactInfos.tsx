@@ -121,7 +121,10 @@ function makeEmptyDraft(
     function: "",
     status: Status.NO_EXCHANGE,
     phoneNumber: ["", ""],
-    groupId: seletedGroupId ?? "-1",
+    // Pré-remplissage seulement si un sous-groupe est choisi dans la barre du
+    // haut : le groupe seul peut y avoir été sélectionné automatiquement, et
+    // l'utilisateur croirait alors le choix déjà fait.
+    groupId: selectedSubGroupId ? (seletedGroupId ?? "-1") : "-1",
     subGroupId: selectedSubGroupId ?? "-1",
     lastContact: "",
     lastEmail: "",
