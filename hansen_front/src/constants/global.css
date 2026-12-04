@@ -43,3 +43,22 @@ textarea {
 *::-webkit-scrollbar-track {
   background: transparent;
 }
+
+/* Exception : barre horizontale visible sur les grilles (colonnes hors écran).
+   Sélecteur d'attribut = plus spécifique que "*", il l'emporte sur les règles ci-dessus. */
+[data-gridhscroll] {
+  scrollbar-width: thin;
+  scrollbar-color: #9fb6c3 transparent;
+}
+[data-gridhscroll]::-webkit-scrollbar {
+  height: 10px;
+}
+[data-gridhscroll]::-webkit-scrollbar-thumb {
+  background: #9fb6c3;
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+[data-gridhscroll]::-webkit-scrollbar-thumb:hover {
+  background-color: #1f536e;
+}

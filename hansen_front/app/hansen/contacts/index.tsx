@@ -2,25 +2,41 @@ import {
   EmailTemplateOption,
   MultiSelectionOptions,
 } from "@/components/contacts/MultiSelectionOptions";
+import { skipToken } from "@reduxjs/toolkit/query";
 import { ContactInfos } from "@/components/grid/ContactInfos";
 import { Grid, GridColumnDef } from "@/components/grid/Grid";
 import { Select } from "@/components/ui/Select";
+import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
+import { CallDatesCell } from "@/components/contacts/CallDatesCell";
+import { NoteCell } from "@/components/contacts/NoteCell";
+import { formatPhoneDisplay } from "@/utils/phone";
 import type { SelectOption } from "@/components/ui/select.types";
 import { useThemeColor } from "@/hooks/use-theme-color";
 import {
   BulkUpdateEmailsResult,
   Contact,
   ContactEmailStatus,
+  ContactsFilterArgs,
+  ContactsPageArgs,
+  ContactSortField,
+  contactsApi,
   CONTACT_EMAIL_STATUS_LABEL,
   CONTACT_STATUS_LABEL,
   contactStatusOptions,
+  CallOutcome,
+  callOutcomeOptions,
+  EmailConflict,
+  getEmailConflict,
   Status,
+  useAddContactCallMutation,
   useBulkDeleteContactsMutation,
   useBulkUpdateEmailsMutation,
   useDeleteContactMutation,
-  useGetContactsByGroupQuery,
+  useGetContactsPageQuery,
+  useLazyGetContactIdsQuery,
   useUpdateContactInlineMutation,
 } from "@/services/contactsApi";
+import type { PaginationState, SortingState } from "@tanstack/react-table";
 import { useGetEmailAddressTemplatesQuery } from "@/services/emailAddressTemplatesApi";
 import { useGetGroupsQuery } from "@/services/groupsApi";
 import { useGetMeQuery } from "@/services/usersApi";
@@ -33,6 +49,7 @@ import React, {
   useState,
 } from "react";
 import {
+  ActivityIndicator,
   Alert,
   Dimensions,
   Modal,
@@ -44,10 +61,70 @@ import {
   View,
 } from "react-native";
 
+// En édition, le panneau garde l'objet contact : il ne dépend plus de la page
+// chargée (le contact peut changer de page après un tri / une modification).
 type PanelState =
   | { type: "create" }
-  | { type: "edit"; contactId: string }
+  | { type: "edit"; contact: Contact }
   | null;
+
+/** Nombre de contacts par page (envoyé à GET /contacts/page). */
+const PAGE_SIZE = 10;
+/** Délai avant d'envoyer la recherche par colonne au serveur. */
+const SEARCH_DEBOUNCE_MS = 300;
+
+// --- Mode de la grille : Normal (colonnes historiques) ou Call (appels) ---
+type GridMode = "normal" | "call";
+const GRID_MODE_STORAGE_KEY = "hansen.contacts.gridMode";
+
+/** Colonnes triables (côté serveur) de chaque mode. */
+const SORTABLE_COLUMNS: Record<GridMode, readonly ContactSortField[]> = {
+  normal: [
+    "lastName",
+    "firstName",
+    "email",
+    "function",
+    "phoneNumberFirst",
+    "lastEmail",
+    "lastContact",
+  ],
+  call: ["lastName", "firstName", "email", "phoneNumberFirst", "lastCall"],
+};
+
+/** Mode mémorisé par navigateur (localStorage peut être indisponible). */
+function readStoredGridMode(): GridMode {
+  try {
+    return globalThis.localStorage?.getItem(GRID_MODE_STORAGE_KEY) === "call"
+      ? "call"
+      : "normal";
+  } catch {
+    return "normal";
+  }
+}
+
+function storeGridMode(mode: GridMode) {
+  try {
+    globalThis.localStorage?.setItem(GRID_MODE_STORAGE_KEY, mode);
+  } catch {
+    // stockage indisponible : le mode n'est simplement pas mémorisé
+  }
+}
+
+const getContactRowId = (contact: { id: string }) => contact.id;
+
+/** Option « vide » de la colonne Résultat (Radix refuse une valeur ""). */
+const CALL_OUTCOME_NONE = "__NONE__";
+
+const EMPTY_CONTACTS: Contact[] = [];
+
+function useDebouncedValue<T>(value: T, delayMs: number): T {
+  const [debounced, setDebounced] = useState(value);
+  useEffect(() => {
+    const t = setTimeout(() => setDebounced(value), delayMs);
+    return () => clearTimeout(t);
+  }, [value, delayMs]);
+  return debounced;
+}
 
 type ContactSearchField =
   | "lastName"
@@ -110,38 +187,6 @@ function parseContactDate(value: unknown): Date | null {
   const fr = FR_DATE_RE.exec(s);
   const d = fr ? new Date(+fr[3], +fr[2] - 1, +fr[1]) : new Date(s);
   return Number.isNaN(d.getTime()) ? null : d;
-}
-
-function normalizeSearchText(value: unknown) {
-  return String(value ?? "")
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .trim();
-}
-
-function getContactFieldSearchValue(
-  contact: Contact,
-  field: ContactSearchField
-): string {
-  switch (field) {
-    case "lastName":
-      return contact.lastName ?? "";
-    case "firstName":
-      return contact.firstName ?? "";
-    case "email":
-      return contact.email ?? "";
-    case "function":
-      return contact.function ?? "";
-    case "emailStatusReason":
-      return contact.emailStatusReason ?? "";
-    case "phoneNumberFirst":
-      return contact.phoneNumber?.[0] ?? "";
-    case "lastEmail":
-      return contact.lastEmail ?? "";
-    default:
-      return "";
-  }
 }
 
 function HeaderSearchButton(props: {
@@ -498,6 +543,145 @@ function EmailStatusHeaderFilterButton(props: {
   );
 }
 
+/**
+ * Filtre d'en-tête sur une liste de valeurs (même rendu que les filtres
+ * Statut / État email). Utilisé pour « Résultat » en mode Call.
+ */
+function OptionHeaderFilterButton<T extends string>(props: {
+  value: T | null;
+  onChange: (value: T | null) => void;
+  options: { value: T; label: string }[];
+  /** Ex. « le résultat » -> « Filtrer le résultat ». */
+  subject: string;
+  disabled?: boolean;
+}) {
+  const { value, onChange, options, subject, disabled = false } = props;
+
+  const anchorRef = useRef<View>(null);
+  const [open, setOpen] = useState(false);
+  const [anchor, setAnchor] = useState<{
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  } | null>(null);
+
+  const isActive = value !== null;
+
+  const items = useMemo(
+    () => [
+      { key: "ALL", label: "Tous", value: null as T | null },
+      ...options.map((opt) => ({
+        key: opt.value,
+        label: opt.label,
+        value: opt.value as T | null,
+      })),
+    ],
+    [options]
+  );
+
+  const openMenu = useCallback(() => {
+    if (disabled) return;
+    anchorRef.current?.measureInWindow((x, y, width, height) => {
+      setAnchor({ x, y, width, height });
+      setOpen(true);
+    });
+  }, [disabled]);
+
+  const closeMenu = useCallback(() => setOpen(false), []);
+
+  const screenWidth = Dimensions.get("window").width;
+  const MENU_WIDTH = 240;
+  const menuLeft = anchor
+    ? clamp(anchor.x + anchor.width - MENU_WIDTH, 8, screenWidth - MENU_WIDTH - 8)
+    : 8;
+  const menuTop = anchor ? anchor.y + anchor.height + 6 : 8;
+
+  const currentLabel =
+    options.find((opt) => opt.value === value)?.label ?? "Tous";
+
+  return (
+    <View ref={anchorRef} collapsable={false} style={styles.statusFilterAnchor}>
+      <Pressable
+        onPress={openMenu}
+        disabled={disabled}
+        accessibilityRole="button"
+        accessibilityLabel={`Filtrer ${subject}. Valeur actuelle : ${currentLabel}`}
+        style={({ pressed }) => [
+          styles.statusFilterBtn,
+          isActive && styles.statusFilterBtnActive,
+          (pressed || disabled) && styles.statusFilterBtnDim,
+        ]}
+      >
+        <Ionicons
+          name={isActive ? "funnel" : "funnel-outline"}
+          size={14}
+          color={isActive ? "#1F536E" : "#475569"}
+        />
+        {isActive ? <View style={styles.statusFilterDot} /> : null}
+      </Pressable>
+
+      <Modal
+        visible={open}
+        transparent
+        animationType="fade"
+        onRequestClose={closeMenu}
+      >
+        <View style={styles.menuOverlayRoot}>
+          <Pressable style={styles.menuOverlayBackdrop} onPress={closeMenu} />
+
+          <View
+            style={[
+              styles.statusFilterMenu,
+              { width: MENU_WIDTH, left: menuLeft, top: menuTop },
+            ]}
+          >
+            <Text style={styles.statusFilterMenuTitle}>Filtrer {subject}</Text>
+            <Text style={styles.statusFilterMenuSubtitle}>
+              Valeur actuelle : {currentLabel}
+            </Text>
+
+            <View style={styles.statusFilterMenuDivider} />
+
+            {items.map((item) => {
+              const selected =
+                item.value === null ? value === null : value === item.value;
+
+              return (
+                <Pressable
+                  key={item.key}
+                  onPress={() => {
+                    onChange(item.value);
+                    closeMenu();
+                  }}
+                  style={({ pressed }) => [
+                    styles.statusFilterMenuItem,
+                    selected && styles.statusFilterMenuItemSelected,
+                    pressed && styles.statusFilterMenuItemPressed,
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.statusFilterMenuItemText,
+                      selected && styles.statusFilterMenuItemTextSelected,
+                    ]}
+                  >
+                    {item.label}
+                  </Text>
+
+                  {selected ? (
+                    <Ionicons name="checkmark" size={16} color="#1F536E" />
+                  ) : null}
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+      </Modal>
+    </View>
+  );
+}
+
 function buildBulkUpdateSummary(result: BulkUpdateEmailsResult) {
   const lines = [
     `Demandés : ${result.requestedCount}`,
@@ -528,9 +712,15 @@ export default function ContactsScreen() {
 
   const [groupId, setGroupId] = useState<string | null>(null);
   const [subGroupId, setSubGroupId] = useState<string | null>(null);
+  // Passe à true une fois le groupe initial choisi : évite de charger toute la
+  // base au démarrage. Ensuite, groupId === null signifie « toute la base ».
+  const [groupsReady, setGroupsReady] = useState(false);
   const [statusFilter, setStatusFilter] = useState<Status | null>(null);
   const [emailStatusFilter, setEmailStatusFilter] =
     useState<ContactEmailStatus | null>(null);
+  const [callOutcomeFilter, setCallOutcomeFilter] =
+    useState<CallOutcome | null>(null);
+  const [gridMode, setGridModeState] = useState<GridMode>(readStoredGridMode);
   const [columnSearch, setColumnSearch] = useState<ColumnSearchState>({});
   const [searchModal, setSearchModal] = useState<SearchModalState>({
     open: false,
@@ -541,11 +731,111 @@ export default function ContactsScreen() {
   const [panel, setPanel] = useState<PanelState>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
 
+  const [sorting, setSorting] = useState<SortingState>([]);
+  const debouncedColumnSearch = useDebouncedValue(
+    columnSearch,
+    SEARCH_DEBOUNCE_MS
+  );
+
+  // Filtres + recherche envoyés au serveur. Sans groupe : toute la base.
+  // (null tant que le groupe initial n'est pas choisi)
+  const filterArgs = useMemo<ContactsFilterArgs | null>(() => {
+    if (!groupsReady) return null;
+    return {
+      groupId: groupId ?? undefined,
+      subGroupId: subGroupId ?? undefined,
+      status: statusFilter ?? undefined,
+      emailStatus: emailStatusFilter ?? undefined,
+      callOutcome: callOutcomeFilter ?? undefined,
+      ...debouncedColumnSearch,
+    };
+  }, [
+    groupsReady,
+    groupId,
+    subGroupId,
+    statusFilter,
+    emailStatusFilter,
+    callOutcomeFilter,
+    debouncedColumnSearch,
+  ]);
+  const filterKey = useMemo(
+    () => JSON.stringify({ filterArgs, sorting }),
+    [filterArgs, sorting]
+  );
+
+  // Page courante liée à la clé filtres + tri : si la clé change, on repart de la
+  // page 1 dès ce rendu (pas de requête parasite sur l'ancienne page).
+  const [pageState, setPageState] = useState({ key: filterKey, pageIndex: 0 });
+  const pageIndex = pageState.key === filterKey ? pageState.pageIndex : 0;
+
+  const pagination = useMemo<PaginationState>(
+    () => ({ pageIndex, pageSize: PAGE_SIZE }),
+    [pageIndex]
+  );
+
+  const onPaginationChange = useCallback(
+    (next: PaginationState) => {
+      setPageState({ key: filterKey, pageIndex: next.pageIndex });
+    },
+    [filterKey]
+  );
+
+  const pageArgs = useMemo<ContactsPageArgs | null>(() => {
+    if (!filterArgs) return null;
+    const sort = sorting[0];
+    return {
+      ...filterArgs,
+      page: pageIndex + 1,
+      pageSize: PAGE_SIZE,
+      ...(sort
+        ? {
+            sortField: sort.id as ContactSortField,
+            sortDir: sort.desc ? "desc" : "asc",
+          }
+        : {}),
+    };
+  }, [filterArgs, sorting, pageIndex]);
+
   const {
-    data: contacts = [],
+    data: pageData,
+    currentData: currentPageData,
     refetch: refetchContacts,
     isFetching: contactsFetching,
-  } = useGetContactsByGroupQuery(groupId ? { groupId } : (undefined as any));
+  } = useGetContactsPageQuery(pageArgs ?? skipToken);
+
+  // `data` garde la page précédente pendant le chargement (pas de grille vide).
+  const contacts = pageData?.items ?? EMPTY_CONTACTS;
+  const total = pageData?.total ?? 0;
+
+  // Page hors bornes (ex. suppression du dernier contact de la dernière page).
+  useEffect(() => {
+    if (!currentPageData) return;
+    const lastPageIndex = Math.max(
+      0,
+      Math.ceil(currentPageData.total / PAGE_SIZE) - 1
+    );
+    if (pageIndex > lastPageIndex) {
+      setPageState({ key: filterKey, pageIndex: lastPageIndex });
+    }
+  }, [currentPageData, pageIndex, filterKey]);
+
+  // Préchargement de la page suivante.
+  const prefetchPage = contactsApi.usePrefetch("getContactsPage");
+  useEffect(() => {
+    if (!pageArgs || !currentPageData) return;
+    if ((pageIndex + 1) * PAGE_SIZE >= currentPageData.total) return;
+    prefetchPage({ ...pageArgs, page: pageArgs.page + 1 });
+  }, [pageArgs, currentPageData, pageIndex, prefetchPage]);
+
+  // « Tout sélectionner (filtrés) » : ids récupérés à la demande via GET /contacts/ids.
+  const [fetchContactIds, contactIdsResult] = useLazyGetContactIdsQuery();
+  const filterArgsKey = useMemo(() => JSON.stringify(filterArgs), [filterArgs]);
+  const filteredIds =
+    contactIdsResult.currentData &&
+    JSON.stringify(contactIdsResult.originalArgs) === filterArgsKey
+      ? contactIdsResult.currentData
+      : null;
+  const fetchingIds = contactIdsResult.isFetching;
 
   const [updateContactInline] = useUpdateContactInlineMutation();
 
@@ -565,18 +855,44 @@ export default function ContactsScreen() {
     );
   }, [currentUserLoading, currentUser]);
 
+  // Changement de groupe (ou effacement avec null = toute la base) :
+  // le sous-groupe et les filtres de statut sont réinitialisés.
+  const selectGroup = useCallback((id: string | null) => {
+    setGroupId(id);
+    setSubGroupId(null);
+    setStatusFilter(null);
+    setEmailStatusFilter(null);
+    setCallOutcomeFilter(null);
+  }, []);
+
+  // Bascule Normal / Call : le tri est conservé s'il existe dans le nouveau mode.
+  const setGridMode = useCallback((mode: GridMode) => {
+    setGridModeState(mode);
+    storeGridMode(mode);
+    setSorting((prev) =>
+      prev.every((s) => SORTABLE_COLUMNS[mode].includes(s.id as ContactSortField))
+        ? prev
+        : []
+    );
+  }, []);
+
+  // Premier groupe sélectionné automatiquement au premier chargement, ou si le
+  // groupe courant n'existe plus. Un groupe effacé volontairement reste vide.
   useEffect(() => {
     if (!groups.length) return;
 
-    const currentIsValid =
-      groupId !== null && groups.some((g) => g.id === groupId);
-    if (!currentIsValid) {
-      setGroupId(groups[0].id);
-      setSubGroupId(null);
-      setStatusFilter(null);
-      setEmailStatusFilter(null);
+    if (!groupsReady) {
+      if (groupId === null || !groups.some((g) => g.id === groupId)) {
+        selectGroup(groups[0].id);
+      }
+      setGroupsReady(true);
+      return;
     }
-  }, [groups, groupId]);
+
+    if (groupId !== null && !groups.some((g) => g.id === groupId)) {
+      selectGroup(groups[0].id);
+    }
+  }, [groups, groupId, groupsReady, selectGroup]);
 
   const groupOptions = useMemo<SelectOption<string>[]>(
     () => groups.map((g) => ({ value: g.id, label: g.name })),
@@ -665,53 +981,59 @@ export default function ContactsScreen() {
     }));
   }, [searchModal.field]);
 
-  const filteredContacts = useMemo(() => {
-    let list = contacts;
-
-    if (subGroupId) list = list.filter((c) => c.subGroupId === subGroupId);
-    if (statusFilter) list = list.filter((c) => c.status === statusFilter);
-    if (emailStatusFilter) {
-      list = list.filter((c) => c.emailStatus === emailStatusFilter);
-    }
-
-    const activeSearchEntries = Object.entries(columnSearch).filter(
-      ([, value]) => String(value ?? "").trim().length > 0
-    ) as [ContactSearchField, string][];
-
-    if (activeSearchEntries.length > 0) {
-      list = list.filter((contact) =>
-        activeSearchEntries.every(([field, rawQuery]) => {
-          const query = normalizeSearchText(rawQuery);
-          if (!query) return true;
-
-          const value = normalizeSearchText(
-            getContactFieldSearchValue(contact, field)
-          );
-
-          return value.includes(query);
-        })
-      );
-    }
-
-    return list;
-  }, [contacts, subGroupId, statusFilter, emailStatusFilter, columnSearch]);
-
+  // Filtrage / tri / pagination : faits côté serveur (GET /contacts/page).
+  // La sélection est conservée d'une page à l'autre ; elle n'est vidée que
+  // quand un filtre ou une recherche change.
   useEffect(() => {
     setSelectedIds(new Set());
-  }, [groupId, subGroupId, statusFilter, emailStatusFilter, columnSearch]);
+  }, [
+    groupId,
+    subGroupId,
+    statusFilter,
+    emailStatusFilter,
+    callOutcomeFilter,
+    columnSearch,
+  ]);
 
-  useEffect(() => {
-    const existing = new Set(filteredContacts.map((c) => c.id));
-    setSelectedIds((prev) => {
-      let changed = false;
-      const next = new Set<string>();
-      for (const id of prev) {
-        if (existing.has(id)) next.add(id);
-        else changed = true;
-      }
-      return changed ? next : prev;
-    });
-  }, [filteredContacts]);
+  // Filtres actifs portant sur des colonnes masquées dans le mode courant :
+  // ils restent appliqués, on les signale dans la barre d'outils.
+  const hiddenActiveFilters = useMemo(() => {
+    const labels: string[] = [];
+    const has = (v?: string) => (v ?? "").trim().length > 0;
+    if (gridMode === "call") {
+      if (statusFilter) labels.push("Statut");
+      if (emailStatusFilter) labels.push("État email");
+      if (has(columnSearch.function)) labels.push("Fonction");
+      if (has(columnSearch.emailStatusReason)) labels.push("Raison");
+      if (has(columnSearch.lastEmail)) labels.push("Dernier Email");
+    } else if (callOutcomeFilter) {
+      labels.push("Résultat");
+    }
+    return labels;
+  }, [
+    gridMode,
+    statusFilter,
+    emailStatusFilter,
+    callOutcomeFilter,
+    columnSearch.function,
+    columnSearch.emailStatusReason,
+    columnSearch.lastEmail,
+  ]);
+
+  const clearHiddenFilters = useCallback(() => {
+    if (gridMode === "call") {
+      setStatusFilter(null);
+      setEmailStatusFilter(null);
+      setColumnSearch((prev) => ({
+        ...prev,
+        function: "",
+        emailStatusReason: "",
+        lastEmail: "",
+      }));
+    } else {
+      setCallOutcomeFilter(null);
+    }
+  }, [gridMode]);
 
   const selectionCount = selectedIds.size;
   const actionsBusy = isDeleting || isBulkDeleting || isBulkUpdatingEmails;
@@ -747,17 +1069,76 @@ export default function ContactsScreen() {
   }, []);
 
   const openContactInfos = useCallback((contact: Contact) => {
-    setPanel({ type: "edit", contactId: contact.id });
+    setPanel({ type: "edit", contact });
   }, []);
 
+  // Ouvre un contact par son id (pop-up « email déjà utilisé » de la fiche) :
+  // il peut être dans un autre groupe / sous-groupe, donc hors de la page affichée.
+  const [fetchContactById] = contactsApi.useLazyGetContactByIdQuery();
+  const openContactById = useCallback(
+    async (contactId: string) => {
+      try {
+        const contact = await fetchContactById({ id: contactId }).unwrap();
+        setPanel({ type: "edit", contact });
+      } catch {
+        // contact supprimé entre-temps : on reste sur la fiche courante
+      }
+    },
+    [fetchContactById]
+  );
+
+  // Pop-up « email déjà utilisé » pour l'édition dans la grille.
+  const [gridEmailConflict, setGridEmailConflict] = useState<
+    (EmailConflict & { email: string }) | null
+  >(null);
+
+  const openGridConflictingContact = useCallback(async () => {
+    const existingId = gridEmailConflict?.existingContactId;
+    setGridEmailConflict(null);
+    if (existingId) await openContactById(existingId);
+  }, [gridEmailConflict, openContactById]);
+
+  const canRefresh = !!pageArgs && !contactsFetching;
+
   const handleRefreshContacts = useCallback(async () => {
-    if (!groupId || contactsFetching) return;
+    if (!canRefresh) return;
     try {
       await refetchContacts();
     } catch {
       //
     }
-  }, [contactsFetching, groupId, refetchContacts]);
+  }, [canRefresh, refetchContacts]);
+
+  const allFilteredSelected =
+    !!filteredIds &&
+    filteredIds.length > 0 &&
+    filteredIds.every((id) => selectedIds.has(id));
+
+  const toggleSelectAllFiltered = useCallback(async () => {
+    if (!filterArgs || fetchingIds) return;
+
+    if (allFilteredSelected && filteredIds) {
+      setSelectedForMany(filteredIds, false);
+      return;
+    }
+
+    try {
+      const ids = await fetchContactIds(filterArgs).unwrap();
+      setSelectedForMany(ids, true);
+    } catch {
+      showInfo({
+        title: "Erreur",
+        message: "Impossible de récupérer la liste des contacts filtrés.",
+      });
+    }
+  }, [
+    allFilteredSelected,
+    fetchContactIds,
+    fetchingIds,
+    filterArgs,
+    filteredIds,
+    setSelectedForMany,
+  ]);
 
   const onRequestDelete = useCallback(
     async (contact: Contact) => {
@@ -774,7 +1155,7 @@ export default function ContactsScreen() {
         await deleteContact({ id: contact.id }).unwrap();
 
         setPanel((prev) => {
-          if (prev?.type === "edit" && prev.contactId === contact.id)
+          if (prev?.type === "edit" && prev.contact.id === contact.id)
             return null;
           return prev;
         });
@@ -810,7 +1191,7 @@ export default function ContactsScreen() {
 
       setPanel((prev) => {
         if (prev?.type !== "edit") return prev;
-        if (ids.includes(prev.contactId)) return null;
+        if (ids.includes(prev.contact.id)) return null;
         return prev;
       });
 
@@ -891,25 +1272,83 @@ export default function ContactsScreen() {
     };
   }, []);
 
-  const columns = useMemo<GridColumnDef<Contact>[]>(
+  const handleCellUpdate = useCallback(
+    async ({ row, columnId }: { row: Contact; columnId: string }) => {
+      try {
+        await updateContactInline({
+          id: row.id,
+          data: {
+            ...buildUpdatePayload(row),
+            // Mode Call : le résultat n'est envoyé que s'il a été modifié.
+            ...(columnId === "callOutcome"
+              ? { callOutcome: row.callOutcome ?? null }
+              : {}),
+          },
+        }).unwrap();
+      } catch (err) {
+        const conflict = getEmailConflict(err);
+        if (conflict) setGridEmailConflict({ ...conflict, email: row.email });
+        // Relancée : le Grid remet la cellule à sa valeur d'avant.
+        throw err;
+      }
+    },
+    [buildUpdatePayload, updateContactInline]
+  );
+
+  // --- Mode Call ---
+  const [addContactCall] = useAddContactCallMutation();
+  // Contacts dont l'appel (bouton téléphone) est en cours d'enregistrement.
+  const [callingIds, setCallingIds] = useState<Set<string>>(() => new Set());
+
+  const registerCall = useCallback(
+    async (contact: Contact) => {
+      setCallingIds((prev) => new Set(prev).add(contact.id));
+      try {
+        await addContactCall({ id: contact.id }).unwrap();
+      } catch {
+        showInfo({
+          title: "Appel non enregistré",
+          message:
+            "La date d'appel n'a pas pu être enregistrée. Réessayez dans un instant.",
+        });
+      } finally {
+        setCallingIds((prev) => {
+          const next = new Set(prev);
+          next.delete(contact.id);
+          return next;
+        });
+      }
+    },
+    [addContactCall]
+  );
+
+  const saveCallDates = useCallback(
+    (contact: Contact, callDates: string[]) =>
+      updateContactInline({ id: contact.id, data: { callDates } }).unwrap(),
+    [updateContactInline]
+  );
+
+  const saveCallNote = useCallback(
+    (contact: Contact, callNote: string | null) =>
+      updateContactInline({ id: contact.id, data: { callNote } }).unwrap(),
+    [updateContactInline]
+  );
+
+  const normalColumns = useMemo<GridColumnDef<Contact>[]>(
     () => [
       {
         id: "__select__",
         header: ({ table }: any) => {
           const pageRows = table.getPaginationRowModel().rows as any[];
           const pageIds = pageRows.map((r) => r.original.id as string);
-          const filteredIds = filteredContacts.map((c) => c.id);
 
           const allPageSelected =
             pageIds.length > 0 && pageIds.every((id) => selectedIds.has(id));
           const somePageSelected = pageIds.some((id) => selectedIds.has(id));
 
-          const allFilteredSelected =
-            filteredIds.length > 0 &&
-            filteredIds.every((id) => selectedIds.has(id));
-          const someFilteredSelected = filteredIds.some((id) =>
-            selectedIds.has(id)
-          );
+          // La sélection est vidée à chaque changement de filtre : toute
+          // sélection en cours appartient donc aux contacts filtrés.
+          const someFilteredSelected = selectedIds.size > 0;
 
           const pageIconName = allPageSelected
             ? "checkbox"
@@ -947,21 +1386,18 @@ export default function ContactsScreen() {
               </Pressable>
 
               <Pressable
-                onPress={() => {
-                  if (!filteredIds.length) return;
-                  setSelectedForMany(filteredIds, !allFilteredSelected);
-                }}
+                onPress={toggleSelectAllFiltered}
                 hitSlop={8}
                 accessibilityRole="checkbox"
                 accessibilityState={{ checked: allFilteredSelected }}
-                accessibilityLabel="Sélectionner tous les contacts actuellement affichés par la grille"
+                accessibilityLabel="Sélectionner tous les contacts filtrés (toutes les pages)"
                 style={({ pressed }) => [
                   styles.checkboxHeaderBtn,
                   (allFilteredSelected || someFilteredSelected) &&
                     styles.checkboxHeaderBtnActive,
                   pressed && { opacity: 0.75 },
                 ]}
-                disabled={actionsBusy || filteredIds.length === 0}
+                disabled={actionsBusy || fetchingIds || total === 0}
               >
                 <Ionicons
                   name={allIconName as any}
@@ -1155,6 +1591,7 @@ export default function ContactsScreen() {
         cell: (info) => String(info.getValue() ?? ""),
         meta: {
           editable: true,
+          formatDisplay: formatPhoneDisplay,
           updateValue: (row: Contact, value: unknown) => ({
             ...row,
             phoneNumber: [String(value ?? ""), row.phoneNumber?.[1] ?? ""],
@@ -1177,9 +1614,7 @@ export default function ContactsScreen() {
         accessorKey: "lastContact",
         header: "Date de contact",
         cell: (info) => formatDateFR(info.getValue()),
-        sortingFn: (a, b, columnId) =>
-          (parseContactDate(a.getValue(columnId))?.getTime() ?? 0) -
-          (parseContactDate(b.getValue(columnId))?.getTime() ?? 0),
+        // Tri serveur sur lastContactDate (sortField = "lastContact").
       },
       {
         id: "actions",
@@ -1187,29 +1622,53 @@ export default function ContactsScreen() {
           <View style={styles.actionsHeader}>
             <Pressable
               onPress={handleRefreshContacts}
-              disabled={!groupId || contactsFetching}
+              disabled={!canRefresh}
               hitSlop={8}
               accessibilityRole="button"
               accessibilityLabel="Rafraîchir les contacts"
               style={({ pressed }) => [
                 styles.actionsHeaderBtn,
-                (!groupId || contactsFetching) &&
-                  styles.actionsHeaderBtnDisabled,
-                pressed && groupId && !contactsFetching && { opacity: 0.75 },
+                !canRefresh && styles.actionsHeaderBtnDisabled,
+                pressed && canRefresh && { opacity: 0.75 },
               ]}
             >
               <Ionicons
                 name="refresh-outline"
                 size={16}
-                color={!groupId || contactsFetching ? "#94A3B8" : "#1F536E"}
+                color={canRefresh ? "#1F536E" : "#94A3B8"}
               />
             </Pressable>
           </View>
         ),
         enableSorting: false,
-        meta: { width: 64 },
+        meta: { width: gridMode === "call" ? 96 : 64 },
         cell: ({ row }) => (
           <View style={styles.rowActions}>
+            {gridMode === "call" ? (
+              <Pressable
+                onPress={() => registerCall(row.original)}
+                disabled={actionsBusy || callingIds.has(row.original.id)}
+                hitSlop={8}
+                style={({ pressed }) => ({
+                  width: 26,
+                  height: 26,
+                  borderRadius: 8,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  opacity:
+                    actionsBusy || callingIds.has(row.original.id)
+                      ? 0.4
+                      : pressed
+                      ? 0.7
+                      : 1,
+                })}
+                accessibilityRole="button"
+                accessibilityLabel="Enregistrer un appel aujourd'hui"
+              >
+                <Ionicons name="call-outline" size={16} color="#1F536E" />
+              </Pressable>
+            ) : null}
+
             <Pressable
               onPress={() => onRequestDelete(row.original)}
               disabled={actionsBusy}
@@ -1251,6 +1710,8 @@ export default function ContactsScreen() {
     ],
     [
       actionsBusy,
+      allFilteredSelected,
+      callingIds,
       columnSearch.email,
       columnSearch.emailStatusReason,
       columnSearch.firstName,
@@ -1258,31 +1719,136 @@ export default function ContactsScreen() {
       columnSearch.lastEmail,
       columnSearch.lastName,
       columnSearch.phoneNumberFirst,
-      contactsFetching,
+      canRefresh,
       emailStatusFilter,
-      filteredContacts,
+      fetchingIds,
       formatDateFR,
       getEmailStatusCellStyle,
       getEmailStatusLabel,
-      groupId,
+      gridMode,
       handleRefreshContacts,
       onRequestDelete,
+      registerCall,
       openColumnSearch,
       openContactInfos,
       selectedIds,
       setSelectedForMany,
       statusFilter,
+      toggleSelectAllFiltered,
       toggleSelected,
+      total,
     ]
   );
 
-  const selectedContact =
-    panel?.type === "edit"
-      ? filteredContacts.find((c) => c.id === panel.contactId) ?? null
-      : null;
+  // Colonnes du mode Call. Les colonnes communes (sélection, nom, prénom,
+  // téléphone, email, actions) sont celles du mode Normal (recherche, édition).
+  const callColumns = useMemo<GridColumnDef<Contact>[]>(() => {
+    const shared = (id: string) => {
+      const col = normalColumns.find(
+        (c) => (c.id ?? (c as { accessorKey?: string }).accessorKey) === id
+      );
+      if (!col) throw new Error(`Colonne introuvable : ${id}`);
+      return col;
+    };
+
+    const callOutcomeSelectOptions = [
+      { value: CALL_OUTCOME_NONE, label: "—" },
+      ...callOutcomeOptions,
+    ];
+
+    return [
+      shared("__select__"),
+      shared("lastName"),
+      shared("firstName"),
+      shared("phoneNumberFirst"),
+      {
+        id: "phoneNumberSecond",
+        header: "Téléphone 2",
+        enableSorting: false,
+        accessorFn: (row) => row.phoneNumber?.[1] ?? "",
+        meta: {
+          editable: true,
+          formatDisplay: formatPhoneDisplay,
+          updateValue: (row: Contact, value: unknown) => ({
+            ...row,
+            phoneNumber: [row.phoneNumber?.[0] ?? "", String(value ?? "")],
+          }),
+        },
+      },
+      shared("email"),
+      {
+        // id = champ de tri serveur (sortField "lastCall" -> lastCallDate).
+        id: "lastCall",
+        header: "Dernier appel",
+        accessorFn: (row) => row.callDates?.[0] ?? "",
+        meta: { width: 150 },
+        cell: ({ row }) => (
+          <CallDatesCell
+            dates={row.original.callDates ?? []}
+            onChange={(next) => saveCallDates(row.original, next)}
+            disabled={actionsBusy}
+          />
+        ),
+      },
+      {
+        accessorKey: "callOutcome",
+        header: () => (
+          <View style={styles.statusHeader}>
+            <Text style={styles.statusHeaderText} numberOfLines={1}>
+              Résultat
+            </Text>
+            <OptionHeaderFilterButton<CallOutcome>
+              value={callOutcomeFilter}
+              onChange={setCallOutcomeFilter}
+              options={callOutcomeOptions}
+              subject="le résultat"
+              disabled={actionsBusy}
+            />
+          </View>
+        ),
+        enableSorting: false,
+        meta: {
+          editable: true,
+          editor: "select",
+          selectOptions: callOutcomeSelectOptions,
+          selectPlaceholder: "—",
+          width: 160,
+          updateValue: (row: Contact, value: unknown) => {
+            const v = String(value ?? "");
+            return {
+              ...row,
+              callOutcome:
+                v === CALL_OUTCOME_NONE || v === "" ? null : (v as CallOutcome),
+            };
+          },
+        },
+      },
+      {
+        id: "callNote",
+        header: "Note",
+        enableSorting: false,
+        accessorFn: (row) => row.callNote ?? "",
+        meta: { width: 220 },
+        cell: ({ row }) => (
+          <NoteCell
+            note={row.original.callNote}
+            title={`Note — ${row.original.lastName} ${row.original.firstName}`}
+            onSave={(next) => saveCallNote(row.original, next)}
+            disabled={actionsBusy}
+          />
+        ),
+      },
+      shared("actions"),
+    ];
+  }, [actionsBusy, callOutcomeFilter, normalColumns, saveCallDates, saveCallNote]);
+
+  const columns = gridMode === "call" ? callColumns : normalColumns;
+
+  const selectedContact = panel?.type === "edit" ? panel.contact : null;
 
   const isInfosOpen = panel !== null;
-  const canAddContact = !!subGroupId;
+  // Le groupe / sous-groupe se choisit dans la fiche (pré-rempli avec la barre d'outils).
+  const canAddContact = true;
 
   return (
     <View style={[styles.screen, { backgroundColor: backgroundLight }]}>
@@ -1291,12 +1857,10 @@ export default function ContactsScreen() {
           label="Groupe"
           value={groupId}
           options={groupOptions}
-          onChange={(id) => {
-            setGroupId(id);
-            setSubGroupId(null);
-            setStatusFilter(null);
-            setEmailStatusFilter(null);
-          }}
+          placeholder="Tous les groupes"
+          onChange={selectGroup}
+          // Effacer le groupe efface aussi le sous-groupe (selectGroup).
+          onClear={() => selectGroup(null)}
           searchable
           searchPlaceholder="Rechercher un groupe..."
           disabled={groupsLoading || groupOptions.length === 0 || actionsBusy}
@@ -1306,7 +1870,9 @@ export default function ContactsScreen() {
           label="Sous-Groupe"
           value={subGroupId}
           options={subGroupOptions}
+          placeholder="Tous les sous-groupes"
           onChange={(id) => setSubGroupId(id)}
+          onClear={() => setSubGroupId(null)}
           searchable
           searchPlaceholder="Rechercher un sous-groupe..."
           disabled={!groupId || subGroupOptions.length === 0 || actionsBusy}
@@ -1335,22 +1901,90 @@ export default function ContactsScreen() {
           templateOptions={templateOptions}
           templatesLoading={emailTemplatesLoading}
         />
+
+        <View style={styles.countBox}>
+          {contactsFetching ? (
+            <ActivityIndicator
+              size="small"
+              color="#1F536E"
+              accessibilityLabel="Chargement des contacts"
+            />
+          ) : null}
+          {pageArgs && pageData ? (
+            <Text style={styles.countText}>
+              {total.toLocaleString("fr-FR")} contact{total > 1 ? "s" : ""}
+            </Text>
+          ) : null}
+        </View>
+
+        {hiddenActiveFilters.length > 0 ? (
+          <View style={styles.hiddenFilters}>
+            <Text style={styles.hiddenFiltersText}>
+              Filtres actifs sur colonnes masquées :{" "}
+              {hiddenActiveFilters.join(", ")}
+            </Text>
+            <Pressable
+              onPress={clearHiddenFilters}
+              disabled={actionsBusy}
+              accessibilityRole="button"
+              accessibilityLabel="Effacer les filtres des colonnes masquées"
+            >
+              <Text style={styles.hiddenFiltersClear}>Effacer</Text>
+            </Pressable>
+          </View>
+        ) : null}
+
+        {/* Bascule Normal / Call, en haut à droite */}
+        <View style={styles.modeSwitch} accessibilityRole="radiogroup">
+          {(["normal", "call"] as const).map((mode) => {
+            const active = gridMode === mode;
+            return (
+              <Pressable
+                key={mode}
+                onPress={() => setGridMode(mode)}
+                disabled={active}
+                accessibilityRole="radio"
+                accessibilityState={{ selected: active }}
+                style={({ pressed }) => [
+                  styles.modeSwitchBtn,
+                  active && styles.modeSwitchBtnActive,
+                  pressed && !active && { opacity: 0.8 },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.modeSwitchText,
+                    active && styles.modeSwitchTextActive,
+                  ]}
+                >
+                  {mode === "normal" ? "Normal" : "Call"}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
       </View>
 
       <View style={styles.content}>
         <View style={[styles.panelContainer, { borderColor: border }]}>
           <View style={{ flex: 1, display: isInfosOpen ? "none" : "flex" }}>
             <Grid
-              data={filteredContacts}
+              data={contacts}
               columns={columns}
-              pageSize={10}
+              // Lignes identifiées par contact (et non par position) : changer
+              // de page ne réutilise pas les cellules d'un autre contact.
+              getRowId={getContactRowId}
+              pageSize={PAGE_SIZE}
+              striped
+              manualPagination
+              manualSorting
+              rowCount={total}
+              pagination={pagination}
+              onPaginationChange={onPaginationChange}
+              sorting={sorting}
+              onSortingChange={setSorting}
               clipboardEnabled={clipboardEnabled}
-              onCellUpdate={async ({ row }) => {
-                await updateContactInline({
-                  id: row.id,
-                  data: buildUpdatePayload(row),
-                }).unwrap();
-              }}
+              onCellUpdate={handleCellUpdate}
             />
           </View>
 
@@ -1362,10 +1996,28 @@ export default function ContactsScreen() {
               subGroupIdSelected={subGroupId}
               onClose={() => setPanel(null)}
               onRequestDelete={onRequestDelete}
+              onOpenContact={openContactById}
             />
           </View>
         </View>
       </View>
+
+      <ConfirmDialog
+        open={gridEmailConflict !== null}
+        title="Ce contact existe déjà"
+        message={`Un contact avec l'email « ${
+          gridEmailConflict?.email ?? ""
+        } » existe déjà dans notre base de données.`}
+        cancelText="Fermer"
+        confirmText={
+          gridEmailConflict?.existingContactId ? "Ouvrir le contact" : "OK"
+        }
+        danger={false}
+        confirmFirst
+        lightButtons
+        onCancel={() => setGridEmailConflict(null)}
+        onConfirm={openGridConflictingContact}
+      />
 
       <Modal
         visible={searchModal.open}
@@ -1450,6 +2102,56 @@ const styles = StyleSheet.create({
   addBtnDisabled: { backgroundColor: "#94A3B8" },
   addBtnPressed: { opacity: 0.85 },
   addBtnText: { color: "white", fontWeight: "800", fontSize: 13 },
+
+  countBox: {
+    height: 36,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    marginLeft: "auto",
+  },
+  countText: {
+    fontSize: 13,
+    fontWeight: "700",
+    color: "#475569",
+  },
+
+  // Filtres actifs sur des colonnes masquées par le mode courant.
+  hiddenFilters: {
+    height: 36,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 10,
+    borderRadius: 999,
+    backgroundColor: "#FEF3C7",
+  },
+  hiddenFiltersText: { fontSize: 12, fontWeight: "700", color: "#92400E" },
+  hiddenFiltersClear: {
+    fontSize: 12,
+    fontWeight: "900",
+    color: "#1F536E",
+    textDecorationLine: "underline",
+  },
+
+  // Bascule Normal / Call.
+  modeSwitch: {
+    height: 36,
+    flexDirection: "row",
+    padding: 3,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: "#E5E7EB",
+    backgroundColor: "#FFFFFF",
+  },
+  modeSwitchBtn: {
+    paddingHorizontal: 14,
+    borderRadius: 999,
+    justifyContent: "center",
+  },
+  modeSwitchBtnActive: { backgroundColor: "#1F536E" },
+  modeSwitchText: { fontSize: 13, fontWeight: "800", color: "#1F536E" },
+  modeSwitchTextActive: { color: "#FFFFFF" },
 
   checkboxHeader: {
     width: "100%",
