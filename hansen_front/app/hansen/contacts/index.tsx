@@ -23,10 +23,14 @@ import {
   CONTACT_EMAIL_STATUS_LABEL,
   CONTACT_STATUS_LABEL,
   contactStatusOptions,
+  CALL_OUTCOME_LABEL,
   CallOutcome,
   callOutcomeOptions,
   EmailConflict,
   getEmailConflict,
+  NOTE_FILTER_LABEL,
+  NoteFilter,
+  noteFilterOptions,
   Status,
   useAddContactCallMutation,
   useBulkDeleteContactsMutation,
@@ -553,9 +557,18 @@ function OptionHeaderFilterButton<T extends string>(props: {
   options: { value: T; label: string }[];
   /** Ex. « le résultat » -> « Filtrer le résultat ». */
   subject: string;
+  /** Libellé du choix « sans filtre » (ex. « Toutes » pour la note). */
+  allLabel?: string;
   disabled?: boolean;
 }) {
-  const { value, onChange, options, subject, disabled = false } = props;
+  const {
+    value,
+    onChange,
+    options,
+    subject,
+    allLabel = "Tous",
+    disabled = false,
+  } = props;
 
   const anchorRef = useRef<View>(null);
   const [open, setOpen] = useState(false);
@@ -570,14 +583,14 @@ function OptionHeaderFilterButton<T extends string>(props: {
 
   const items = useMemo(
     () => [
-      { key: "ALL", label: "Tous", value: null as T | null },
+      { key: "ALL", label: allLabel, value: null as T | null },
       ...options.map((opt) => ({
         key: opt.value,
         label: opt.label,
         value: opt.value as T | null,
       })),
     ],
-    [options]
+    [allLabel, options]
   );
 
   const openMenu = useCallback(() => {
@@ -598,7 +611,7 @@ function OptionHeaderFilterButton<T extends string>(props: {
   const menuTop = anchor ? anchor.y + anchor.height + 6 : 8;
 
   const currentLabel =
-    options.find((opt) => opt.value === value)?.label ?? "Tous";
+    options.find((opt) => opt.value === value)?.label ?? allLabel;
 
   return (
     <View ref={anchorRef} collapsable={false} style={styles.statusFilterAnchor}>
@@ -720,6 +733,7 @@ export default function ContactsScreen() {
     useState<ContactEmailStatus | null>(null);
   const [callOutcomeFilter, setCallOutcomeFilter] =
     useState<CallOutcome | null>(null);
+  const [noteFilter, setNoteFilter] = useState<NoteFilter | null>(null);
   const [gridMode, setGridModeState] = useState<GridMode>(readStoredGridMode);
   const [columnSearch, setColumnSearch] = useState<ColumnSearchState>({});
   const [searchModal, setSearchModal] = useState<SearchModalState>({
@@ -747,6 +761,7 @@ export default function ContactsScreen() {
       status: statusFilter ?? undefined,
       emailStatus: emailStatusFilter ?? undefined,
       callOutcome: callOutcomeFilter ?? undefined,
+      callNote: noteFilter ?? undefined,
       ...debouncedColumnSearch,
     };
   }, [
@@ -756,6 +771,7 @@ export default function ContactsScreen() {
     statusFilter,
     emailStatusFilter,
     callOutcomeFilter,
+    noteFilter,
     debouncedColumnSearch,
   ]);
   const filterKey = useMemo(
@@ -801,7 +817,12 @@ export default function ContactsScreen() {
     currentData: currentPageData,
     refetch: refetchContacts,
     isFetching: contactsFetching,
-  } = useGetContactsPageQuery(pageArgs ?? skipToken);
+  } = useGetContactsPageQuery(pageArgs ?? skipToken, {
+    // Toujours redemander au serveur quand filtre / tri / page changent : une
+    // page en cache (60 s) peut être périmée après une modification en ligne
+    // (ex. note ajoutée, puis filtre « Note remplie » encore vide).
+    refetchOnMountOrArgChange: true,
+  });
 
   // `data` garde la page précédente pendant le chargement (pas de grille vide).
   const contacts = pageData?.items ?? EMPTY_CONTACTS;
@@ -992,22 +1013,33 @@ export default function ContactsScreen() {
     statusFilter,
     emailStatusFilter,
     callOutcomeFilter,
+    noteFilter,
     columnSearch,
   ]);
 
   // Filtres actifs portant sur des colonnes masquées dans le mode courant :
   // ils restent appliqués, on les signale dans la barre d'outils.
   const hiddenActiveFilters = useMemo(() => {
+    // « Colonne: valeur » ; texte libre entre guillemets, listes en libellé.
     const labels: string[] = [];
-    const has = (v?: string) => (v ?? "").trim().length > 0;
+    const text = (label: string, v?: string) => {
+      const t = (v ?? "").trim();
+      if (t) labels.push(`${label}: "${t}"`);
+    };
     if (gridMode === "call") {
-      if (statusFilter) labels.push("Statut");
-      if (emailStatusFilter) labels.push("État email");
-      if (has(columnSearch.function)) labels.push("Fonction");
-      if (has(columnSearch.emailStatusReason)) labels.push("Raison");
-      if (has(columnSearch.lastEmail)) labels.push("Dernier Email");
-    } else if (callOutcomeFilter) {
-      labels.push("Résultat");
+      if (statusFilter)
+        labels.push(`Statut: ${CONTACT_STATUS_LABEL[statusFilter]}`);
+      if (emailStatusFilter)
+        labels.push(
+          `État email: ${CONTACT_EMAIL_STATUS_LABEL[emailStatusFilter]}`
+        );
+      text("Fonction", columnSearch.function);
+      text("Raison", columnSearch.emailStatusReason);
+      text("Dernier Email", columnSearch.lastEmail);
+    } else {
+      if (callOutcomeFilter)
+        labels.push(`Résultat: ${CALL_OUTCOME_LABEL[callOutcomeFilter]}`);
+      if (noteFilter) labels.push(NOTE_FILTER_LABEL[noteFilter]);
     }
     return labels;
   }, [
@@ -1015,6 +1047,7 @@ export default function ContactsScreen() {
     statusFilter,
     emailStatusFilter,
     callOutcomeFilter,
+    noteFilter,
     columnSearch.function,
     columnSearch.emailStatusReason,
     columnSearch.lastEmail,
@@ -1032,6 +1065,7 @@ export default function ContactsScreen() {
       }));
     } else {
       setCallOutcomeFilter(null);
+      setNoteFilter(null);
     }
   }, [gridMode]);
 
@@ -1282,6 +1316,12 @@ export default function ContactsScreen() {
             // Mode Call : le résultat n'est envoyé que s'il a été modifié.
             ...(columnId === "callOutcome"
               ? { callOutcome: row.callOutcome ?? null }
+              : {}),
+            // Règle métier : un RDV fait passer le contact à « Rencontré »,
+            // quel que soit son statut actuel (l'utilisateur ajuste ensuite).
+            ...(columnId === "callOutcome" &&
+            row.callOutcome === CallOutcome.MEETING
+              ? { status: Status.MET }
               : {}),
           },
         }).unwrap();
@@ -1825,7 +1865,21 @@ export default function ContactsScreen() {
       },
       {
         id: "callNote",
-        header: "Note",
+        header: () => (
+          <View style={styles.statusHeader}>
+            <Text style={styles.statusHeaderText} numberOfLines={1}>
+              Note
+            </Text>
+            <OptionHeaderFilterButton<NoteFilter>
+              value={noteFilter}
+              onChange={setNoteFilter}
+              options={noteFilterOptions}
+              subject="la note"
+              allLabel="Toutes"
+              disabled={actionsBusy}
+            />
+          </View>
+        ),
         enableSorting: false,
         accessorFn: (row) => row.callNote ?? "",
         meta: { width: 220 },
@@ -1840,7 +1894,14 @@ export default function ContactsScreen() {
       },
       shared("actions"),
     ];
-  }, [actionsBusy, callOutcomeFilter, normalColumns, saveCallDates, saveCallNote]);
+  }, [
+    actionsBusy,
+    callOutcomeFilter,
+    noteFilter,
+    normalColumns,
+    saveCallDates,
+    saveCallNote,
+  ]);
 
   const columns = gridMode === "call" ? callColumns : normalColumns;
 
@@ -1919,7 +1980,7 @@ export default function ContactsScreen() {
 
         {hiddenActiveFilters.length > 0 ? (
           <View style={styles.hiddenFilters}>
-            <Text style={styles.hiddenFiltersText}>
+            <Text style={styles.hiddenFiltersText} numberOfLines={1}>
               Filtres actifs sur colonnes masquées :{" "}
               {hiddenActiveFilters.join(", ")}
             </Text>
@@ -2125,8 +2186,15 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     borderRadius: 999,
     backgroundColor: "#FEF3C7",
+    flexShrink: 1,
+    minWidth: 0,
   },
-  hiddenFiltersText: { fontSize: 12, fontWeight: "700", color: "#92400E" },
+  hiddenFiltersText: {
+    flexShrink: 1,
+    fontSize: 12,
+    fontWeight: "700",
+    color: "#92400E",
+  },
   hiddenFiltersClear: {
     fontSize: 12,
     fontWeight: "900",

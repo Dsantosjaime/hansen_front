@@ -69,6 +69,21 @@ export const callOutcomeOptions: SelectOption<CallOutcome>[] = Object.values(
   CallOutcome
 ).map((value) => ({ value, label: CALL_OUTCOME_LABEL[value] }));
 
+/** Mode Call : filtre de la colonne Note (vide = absente, null ou ""). */
+export enum NoteFilter {
+  EMPTY = "EMPTY",
+  FILLED = "FILLED",
+}
+
+export const NOTE_FILTER_LABEL: Record<NoteFilter, string> = {
+  [NoteFilter.EMPTY]: "Note vide",
+  [NoteFilter.FILLED]: "Note remplie",
+};
+
+export const noteFilterOptions: SelectOption<NoteFilter>[] = Object.values(
+  NoteFilter
+).map((value) => ({ value, label: NOTE_FILTER_LABEL[value] }));
+
 export type Contact = {
   id: string;
   firstName: string;
@@ -119,6 +134,7 @@ export type ContactsFilterArgs = {
   status?: Status;
   emailStatus?: ContactEmailStatus;
   callOutcome?: CallOutcome;
+  callNote?: NoteFilter;
   lastName?: string;
   firstName?: string;
   function?: string;
