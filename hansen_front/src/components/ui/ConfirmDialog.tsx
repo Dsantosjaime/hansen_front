@@ -13,6 +13,11 @@ export type ConfirmDialogProps = {
   onCancel: () => void;
   onConfirm: () => void | Promise<void>;
   danger?: boolean;
+
+  /** Bouton de confirmation à gauche, annulation à droite. */
+  confirmFirst?: boolean;
+  /** Deux boutons fond blanc, texte couleur principale du thème. */
+  lightButtons?: boolean;
 };
 
 export function ConfirmDialog({
@@ -24,11 +29,15 @@ export function ConfirmDialog({
   onCancel,
   onConfirm,
   danger = true,
+  confirmFirst = false,
+  lightButtons = false,
 }: ConfirmDialogProps) {
   const backgroundSecond = useThemeColor({}, "backgroundSecond");
   const text = useThemeColor({ dark: "#F9FAFB" }, "text");
   const muted = useThemeColor({ dark: "#9CA3AF" }, "text");
   const border = useThemeColor({ dark: "#1F2937" }, "text");
+  // Boutons clairs : texte dans la couleur principale du thème (#1F536E).
+  const lightBtnText = useThemeColor({}, "background");
 
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -41,6 +50,54 @@ export function ConfirmDialog({
       setIsSubmitting(false);
     }
   }, [isSubmitting, onConfirm]);
+
+  const cancelButton = (
+    <Pressable
+      onPress={onCancel}
+      disabled={isSubmitting}
+      style={({ pressed }) => [
+        styles.btn,
+        lightButtons ? styles.btnLight : styles.btnGhost,
+        lightButtons ? null : { borderColor: border },
+        { opacity: isSubmitting ? 0.5 : pressed ? 0.85 : 1 },
+      ]}
+      accessibilityRole="button"
+      accessibilityLabel={cancelText}
+    >
+      <Text
+        style={[styles.btnText, { color: lightButtons ? lightBtnText : text }]}
+      >
+        {cancelText}
+      </Text>
+    </Pressable>
+  );
+
+  const confirmButton = (
+    <Pressable
+      onPress={handleConfirm}
+      disabled={isSubmitting}
+      style={({ pressed }) => [
+        styles.btn,
+        lightButtons
+          ? styles.btnLight
+          : danger
+            ? styles.btnDanger
+            : styles.btnPrimary,
+        { opacity: isSubmitting ? 0.5 : pressed ? 0.85 : 1 },
+      ]}
+      accessibilityRole="button"
+      accessibilityLabel={confirmText}
+    >
+      <Text
+        style={[
+          styles.btnText,
+          { color: lightButtons ? lightBtnText : "#fff" },
+        ]}
+      >
+        {isSubmitting ? "..." : confirmText}
+      </Text>
+    </Pressable>
+  );
 
   return (
     <Modal
@@ -61,40 +118,8 @@ export function ConfirmDialog({
           <Text style={[styles.message, { color: muted }]}>{message}</Text>
 
           <View style={styles.actions}>
-            <Pressable
-              onPress={onCancel}
-              disabled={isSubmitting}
-              style={({ pressed }) => [
-                styles.btn,
-                styles.btnGhost,
-                {
-                  borderColor: border,
-                  opacity: isSubmitting ? 0.5 : pressed ? 0.85 : 1,
-                },
-              ]}
-              accessibilityRole="button"
-              accessibilityLabel={cancelText}
-            >
-              <Text style={[styles.btnText, { color: text }]}>
-                {cancelText}
-              </Text>
-            </Pressable>
-
-            <Pressable
-              onPress={handleConfirm}
-              disabled={isSubmitting}
-              style={({ pressed }) => [
-                styles.btn,
-                danger ? styles.btnDanger : styles.btnPrimary,
-                { opacity: isSubmitting ? 0.5 : pressed ? 0.85 : 1 },
-              ]}
-              accessibilityRole="button"
-              accessibilityLabel={confirmText}
-            >
-              <Text style={[styles.btnText, { color: "#fff" }]}>
-                {isSubmitting ? "..." : confirmText}
-              </Text>
-            </Pressable>
+            {confirmFirst ? confirmButton : cancelButton}
+            {confirmFirst ? cancelButton : confirmButton}
           </View>
         </View>
       </View>
@@ -148,6 +173,10 @@ const styles = StyleSheet.create({
   btnPrimary: {
     backgroundColor: "#1F536E",
     borderColor: "#1F536E",
+  },
+  btnLight: {
+    backgroundColor: "#FFFFFF",
+    borderColor: "#FFFFFF",
   },
   btnDanger: {
     backgroundColor: "#B91C1C",

@@ -19,6 +19,7 @@ export function Select<T extends string | number>({
   placeholder = "Sélectionner",
 
   onChange,
+  onClear,
   disabled,
 
   density = "default",
@@ -103,7 +104,9 @@ export function Select<T extends string | number>({
         <SelectPrimitive.Root
           open={open}
           onOpenChange={setOpen}
-          value={selectedKey || undefined}
+          // Avec onClear, on reste contrôlé même vide ("" = placeholder, Radix 2.x) :
+          // sinon Radix garderait l'ancien libellé affiché après effacement.
+          value={onClear ? selectedKey : selectedKey || undefined}
           onValueChange={(k) => {
             const v = map.get(k);
             if (v !== undefined) onChange(v);
@@ -225,6 +228,36 @@ export function Select<T extends string | number>({
             </SelectPrimitive.Content>
           </SelectPrimitive.Portal>
         </SelectPrimitive.Root>
+
+        {onClear && value !== null ? (
+          <button
+            type="button"
+            onClick={onClear}
+            disabled={disabled}
+            aria-label={label ? `Effacer : ${label}` : "Effacer la sélection"}
+            title="Effacer"
+            style={{
+              width: 26,
+              height: 26,
+              flexShrink: 0,
+              borderRadius: 999,
+              border: "1px solid #E5E7EB",
+              background: "white",
+              color: "#475569",
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              fontSize: 15,
+              fontWeight: 700,
+              lineHeight: 1,
+              padding: 0,
+              cursor: disabled ? "default" : "pointer",
+              opacity: disabled ? 0.5 : 1,
+            }}
+          >
+            ×
+          </button>
+        ) : null}
       </div>
     </div>
   );

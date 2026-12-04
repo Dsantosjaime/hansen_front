@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ColumnDef,
+  PaginationState,
   SortingState,
+  Updater,
   flexRender,
   getCoreRowModel,
   getPaginationRowModel,
@@ -33,9 +35,15 @@ type GridColumnMeta<TData extends object> = {
 
   editor?: "text" | "select";
   selectOptions?: { value: string; label: string }[];
+  /** Texte affiché quand la valeur est vide (editor "select"). */
+  selectPlaceholder?: string;
 
   updateValue?: (row: TData, value: unknown, columnId: string) => TData;
   width?: number;
+
+  /** Affichage formaté d'une cellule texte éditable hors saisie
+   *  (la valeur brute est affichée et enregistrée pendant l'édition). */
+  formatDisplay?: (value: string) => string;
 
   editorContainerStyle?: (args: {
     value: unknown;
@@ -60,9 +68,36 @@ type DataGridProps<TData extends object> = {
   pageSize?: number;
   initialPageIndex?: number;
   getRowId?: (row: TData, index: number) => string;
-  onCellUpdate?: (payload: CellUpdatePayload<TData>) => void;
+  /** Si une promesse est renvoyée et rejetée, la cellule est remise à sa valeur d'avant. */
+  onCellUpdate?: (
+    payload: CellUpdatePayload<TData>
+  ) => void | Promise<unknown>;
   clipboardEnabled?: boolean;
+  /** Teinte une ligne sur deux (désactivé par défaut). */
+  striped?: boolean;
+
+  // --- Mode serveur (optionnel) ---
+  // Sans ces props, le Grid pagine et trie localement (comportement historique).
+  // `data` contient alors uniquement la page courante.
+  /** Pagination faite par le parent (côté serveur). */
+  manualPagination?: boolean;
+  /** Tri fait par le parent (côté serveur). */
+  manualSorting?: boolean;
+  /** Nombre total de lignes (mode manualPagination). */
+  rowCount?: number;
+  /** État de pagination contrôlé par le parent. */
+  pagination?: PaginationState;
+  onPaginationChange?: (next: PaginationState) => void;
+  /** État de tri contrôlé par le parent. */
+  sorting?: SortingState;
+  onSortingChange?: (next: SortingState) => void;
 };
+
+function resolveUpdater<T>(updater: Updater<T>, prev: T): T {
+  return typeof updater === "function"
+    ? (updater as (old: T) => T)(prev)
+    : updater;
+}
 
 function clamp(n: number, min: number, max: number) {
   return Math.max(min, Math.min(max, n));
@@ -109,6 +144,8 @@ function EditableCell<TData extends object>(props: {
 }) {
   const initial = String(props.getValue() ?? "");
   const [val, setVal] = useState(initial);
+  const [focused, setFocused] = useState(false);
+  const formatDisplay = props.meta?.formatDisplay;
 
   const skipNextBlurCommitRef = useRef(false);
   const lastCommittedRef = useRef<unknown>(initial);
@@ -177,6 +214,7 @@ function EditableCell<TData extends object>(props: {
           searchable={false}
           showLabel={false}
           density="compact"
+          placeholder={props.meta.selectPlaceholder}
         />
       </View>
     );
@@ -194,13 +232,15 @@ function EditableCell<TData extends object>(props: {
 
   return (
     <TextInput
-      value={val}
+      value={formatDisplay && !focused ? formatDisplay(val) : val}
       onChangeText={setVal}
+      onFocus={() => setFocused(true)}
       onSubmitEditing={() => {
         skipNextBlurCommitRef.current = true;
         commit();
       }}
       onBlur={() => {
+        setFocused(false);
         if (skipNextBlurCommitRef.current) {
           skipNextBlurCommitRef.current = false;
           return;
@@ -229,26 +269,59 @@ export function Grid<TData extends object>({
   getRowId,
   onCellUpdate,
   clipboardEnabled = true,
+  striped = false,
+  manualPagination = false,
+  manualSorting = false,
+  rowCount,
+  pagination: controlledPagination,
+  onPaginationChange,
+  sorting: controlledSorting,
+  onSortingChange,
 }: DataGridProps<TData>) {
-  const [sorting, setSorting] = useState<SortingState>([]);
-  const [pagination, setPagination] = useState({
-    pageIndex: initialPageIndex,
-    pageSize,
-  });
+  const [internalSorting, setInternalSorting] = useState<SortingState>([]);
+  const [internalPagination, setInternalPagination] =
+    useState<PaginationState>({
+      pageIndex: initialPageIndex,
+      pageSize,
+    });
+
+  // État effectif : contrôlé par le parent s'il le fournit, interne sinon.
+  const sorting = controlledSorting ?? internalSorting;
+  const pagination = controlledPagination ?? internalPagination;
+
+  const setPagination = (updater: Updater<PaginationState>) => {
+    const next = resolveUpdater(updater, pagination);
+    if (controlledPagination) onPaginationChange?.(next);
+    else setInternalPagination(next);
+  };
+
+  const setSorting = (updater: Updater<SortingState>) => {
+    const next = resolveUpdater(updater, sorting);
+    if (controlledSorting) {
+      // Le parent gère le retour en page 1 (il connaît ses filtres).
+      onSortingChange?.(next);
+      return;
+    }
+    setInternalSorting(next);
+    setPagination((p) => ({ ...p, pageIndex: 0 }));
+  };
 
   const [localData, setLocalData] = useState<TData[]>(data);
   useEffect(() => setLocalData(data), [data]);
 
   useEffect(() => {
+    // En pagination serveur, `data` ne contient qu'une page : le parent borne lui-même.
+    if (manualPagination || controlledPagination) return;
     const nextPageCount = Math.max(1, Math.ceil(localData.length / pageSize));
     const maxPageIndex = nextPageCount - 1;
 
-    setPagination((prev) => {
+    setInternalPagination((prev) => {
       const nextIndex = Math.min(prev.pageIndex, maxPageIndex);
       if (nextIndex === prev.pageIndex) return prev;
       return { ...prev, pageIndex: nextIndex };
     });
-  }, [localData.length, pageSize]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [localData.length, pageSize, manualPagination]);
 
   const resolvedColumns = useMemo<GridColumnDef<TData>[]>(() => {
     return columns.map((c) => ({
@@ -264,12 +337,14 @@ export function Grid<TData extends object>({
 
     state: { sorting, pagination },
 
-    onSortingChange: (updater) => {
-      setSorting(updater as any);
-      setPagination((p) => ({ ...p, pageIndex: 0 }));
-    },
-
+    onSortingChange: setSorting,
     onPaginationChange: setPagination,
+
+    // Mode serveur : la table affiche `data` tel quel (déjà trié / paginé)
+    // et calcule le nombre de pages à partir de rowCount.
+    manualPagination,
+    manualSorting,
+    ...(manualPagination ? { rowCount: rowCount ?? 0 } : {}),
 
     getCoreRowModel: getCoreRowModel(),
     getSortedRowModel: getSortedRowModel(),
@@ -301,7 +376,25 @@ export function Grid<TData extends object>({
           return next;
         });
 
-        onCellUpdate?.({ row: updatedRow, rowIndex, columnId, value });
+        const result = onCellUpdate?.({
+          row: updatedRow,
+          rowIndex,
+          columnId,
+          value,
+        });
+
+        // Échec de l'enregistrement (promesse rejetée) : on annule la mise à
+        // jour optimiste, la cellule réaffiche la valeur d'avant.
+        if (result && typeof (result as Promise<unknown>).then === "function") {
+          (result as Promise<unknown>).catch(() => {
+            setLocalData((old) => {
+              if (old[rowIndex] !== updatedRow) return old; // déjà remplacée
+              const next = [...old];
+              next[rowIndex] = rowOriginal;
+              return next;
+            });
+          });
+        }
       },
     },
   });
@@ -387,12 +480,34 @@ export function Grid<TData extends object>({
         onKeyDown: preventClipboardShortcuts,
       };
 
+  // Largeur minimale du contenu = somme des largeurs de colonnes
+  // (largeur fixe meta.width, sinon le minWidth 120 des cellules).
+  const minContentWidth = table
+    .getVisibleLeafColumns()
+    .reduce((sum: number, column: any) => {
+      const meta = column.columnDef.meta as GridColumnMeta<TData> | undefined;
+      return sum + (meta?.width ?? DEFAULT_MIN_COLUMN_WIDTH);
+    }, 0);
+
   return (
     <View
       style={[styles.root, !clipboardEnabled ? styles.noSelect : null]}
       {...webBlockContainerProps}
     >
       <View style={styles.card}>
+        {/* Défilement horizontal : en-tête + lignes défilent ensemble quand
+            la somme des largeurs de colonnes dépasse la largeur disponible. */}
+        <ScrollView
+          horizontal
+          // data-gridhscroll : réaffiche la barre horizontale (global.css les masque toutes).
+          {...({ dataSet: { gridhscroll: "true" } } as any)}
+          style={styles.hScroll}
+          contentContainerStyle={[
+            styles.hScrollContent,
+            { minWidth: minContentWidth },
+          ]}
+        >
+        <View style={styles.hInner}>
         <View style={styles.header}>
           {headerGroups[0]?.headers.map((header: any) => {
             const canSort = header.column.getCanSort();
@@ -482,8 +597,14 @@ export function Grid<TData extends object>({
             style={styles.scroll}
             contentContainerStyle={styles.scrollContent}
           >
-            {rows.map((row: any) => (
-              <View key={row.id} style={styles.row}>
+            {rows.map((row: any, rowIdx: number) => (
+              <View
+                key={row.id}
+                style={[
+                  styles.row,
+                  striped && rowIdx % 2 === 1 ? styles.rowStriped : null,
+                ]}
+              >
                 {row.getVisibleCells().map((cell: any) => {
                   const meta = cell.column.columnDef.meta as
                     | GridColumnMeta<TData>
@@ -542,6 +663,8 @@ export function Grid<TData extends object>({
             <View style={styles.filler} />
           </ScrollView>
         </View>
+        </View>
+        </ScrollView>
       </View>
 
       <View style={styles.pagination}>
@@ -604,6 +727,8 @@ export function Grid<TData extends object>({
   );
 }
 
+const DEFAULT_MIN_COLUMN_WIDTH = 120;
+
 const styles = StyleSheet.create({
   root: { flex: 1, minHeight: 0 },
 
@@ -625,7 +750,7 @@ const styles = StyleSheet.create({
   },
   headerCell: {
     flex: 1,
-    minWidth: 120,
+    minWidth: DEFAULT_MIN_COLUMN_WIDTH,
     paddingVertical: 12,
     paddingHorizontal: 12,
     flexDirection: "row",
@@ -653,6 +778,10 @@ const styles = StyleSheet.create({
   sortIconIdle: { opacity: 0.55 },
   sortSpacer: { width: 14 },
 
+  hScroll: { flex: 1 },
+  hScrollContent: { flexGrow: 1 },
+  hInner: { flex: 1, minHeight: 0 },
+
   body: { flex: 1, minHeight: 0 },
   scroll: { flex: 1 },
   scrollContent: { flexGrow: 1 },
@@ -662,9 +791,11 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: "#F1F5F9",
   },
+  /** Teinte une ligne sur deux : bleu principal #1F536E à ~7 % sur blanc. */
+  rowStriped: { backgroundColor: "#EEF3F6" },
   cell: {
     flex: 1,
-    minWidth: 120,
+    minWidth: DEFAULT_MIN_COLUMN_WIDTH,
     paddingVertical: 10,
     paddingHorizontal: 12,
     justifyContent: "center",
