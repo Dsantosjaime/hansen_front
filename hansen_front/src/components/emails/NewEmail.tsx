@@ -1,5 +1,5 @@
 import Ionicons from "@expo/vector-icons/build/Ionicons";
-import React, { useCallback, useMemo, useState } from "react";
+import React, { useCallback, useMemo, useRef, useState } from "react";
 import {
   Alert,
   Platform,
@@ -9,6 +9,7 @@ import {
   View,
 } from "react-native";
 
+import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Select } from "@/components/ui/Select";
 import type { SelectOption } from "@/components/ui/select.types";
 import { Spinner } from "@/components/ui/Spinner";
@@ -19,6 +20,11 @@ import {
   type GroupsAndSubGroupSelected,
 } from "@/components/extract/SelectGroupsSubGroups";
 import {
+  getPendingVerificationConflict,
+  getSendCampaignErrorMessage,
+  type NamedSubGroup,
+  type PendingVerificationConflict,
+  type SendCampaignResult,
   useGetEmailMarketingTemplatesQuery,
   useMarkEmailMarketingCampaignAsSentMutation,
   useSendEmailMarketingCampaignMutation,
@@ -56,6 +62,57 @@ function confirmAction(params: { title: string; message: string }) {
       { text: "Confirmer", style: "default", onPress: () => resolve(true) },
     ]);
   });
+}
+
+type SendDialog =
+  | { kind: "info"; title: string; message: string }
+  | { kind: "pending"; conflict: PendingVerificationConflict };
+
+const plural = (n: number, word: string) => `${n} ${word}${n > 1 ? "s" : ""}`;
+
+const subGroupNames = (list: NamedSubGroup[]) =>
+  list.map((sg) => sg.name).join(", ");
+
+function describeSendResult(result: SendCampaignResult) {
+  const excluded =
+    result.excludedCount > 0
+      ? `\n\n${plural(result.excludedCount, "contact")} exclu${
+          result.excludedCount > 1 ? "s" : ""
+        } (hard bounce ou adresse rejetée par Bouncer).`
+      : "";
+
+  if (result.outcome === "VERIFYING") {
+    return {
+      title: "Vérification des adresses en cours",
+      message:
+        `${plural(result.toVerifyCount, "adresse")} en cours de vérification par Bouncer.\n\n` +
+        "La campagne partira automatiquement à la fin de la vérification (quelques minutes). " +
+        "Son statut est visible dans la liste des campagnes." +
+        excluded,
+    };
+  }
+
+  return {
+    title: "Campagne envoyée",
+    message:
+      `Envoyée à ${plural(result.recipientsLogged ?? 0, "destinataire")}.` +
+      excluded,
+  };
+}
+
+function describePendingConflict(c: PendingVerificationConflict) {
+  const pending = subGroupNames(c.pendingSubGroups);
+  if (c.allPending) {
+    return (
+      `Ce template est déjà en cours de vérification pour tous les sous-groupes sélectionnés : ${pending}.\n\n` +
+      "Attendez la fin de la vérification : la campagne partira automatiquement."
+    );
+  }
+  return (
+    `Ce template est déjà en cours de vérification pour : ${pending}.\n\n` +
+    "Ces sous-groupes seront exclus de cet envoi.\n\n" +
+    `Continuer avec : ${subGroupNames(c.remainingSubGroups)} ?`
+  );
 }
 
 export function NewEmail({ onClose, handleSend }: Props) {
@@ -158,47 +215,80 @@ export function NewEmail({ onClose, handleSend }: Props) {
     [templateId, selected.length, busy]
   );
 
-  const onSend = useCallback(async () => {
-    if (!templateId) return;
-    if (selected.length === 0) return;
+  // Pop-up de l'envoi : résultat, erreur, ou sous-groupes déjà en vérification.
+  const [dialog, setDialog] = useState<SendDialog | null>(null);
+  // Pièce jointe déjà envoyée au serveur : réutilisée si l'utilisateur approuve.
+  const uploadedAttachmentUrlRef = useRef<string | undefined>(undefined);
 
-    const { subGroupIds } = toIdsPayload(selected);
+  const resetForm = useCallback(() => {
+    setSelected([]);
+    setTemplateId(null);
+    setAttachmentAsset(null);
+    uploadedAttachmentUrlRef.current = undefined;
+  }, []);
 
-    let attachmentUrl: string | undefined = undefined;
+  const submit = useCallback(
+    async (opts?: { excludePendingOverlap?: boolean }) => {
+      if (!templateId) return;
+      if (selected.length === 0) return;
 
-    try {
-      if (attachmentAsset) {
-        setUploadingAttachment(true);
-        const uploaded = await uploadAttachmentWeb(attachmentAsset);
-        attachmentUrl = uploaded.attachmentUrl;
+      const { subGroupIds } = toIdsPayload(selected);
+
+      try {
+        let attachmentUrl = uploadedAttachmentUrlRef.current;
+        if (attachmentAsset && !attachmentUrl) {
+          setUploadingAttachment(true);
+          const uploaded = await uploadAttachmentWeb(attachmentAsset);
+          attachmentUrl = uploaded.attachmentUrl;
+          uploadedAttachmentUrlRef.current = attachmentUrl;
+        }
+
+        const result = await sendCampaign({
+          templateId,
+          subGroupIds: subGroupIds.length ? subGroupIds : undefined,
+          ...(attachmentUrl ? { attachmentUrl } : {}),
+          ...(opts?.excludePendingOverlap
+            ? { excludePendingOverlap: true }
+            : {}),
+        }).unwrap();
+
+        if (result.outcome === "SENT") {
+          await handleSend?.({
+            templateId,
+            groups: selected,
+            campaignId: result.campaignId,
+          });
+        }
+
+        setDialog({ kind: "info", ...describeSendResult(result) });
+        resetForm();
+      } catch (err) {
+        const conflict = getPendingVerificationConflict(err);
+        setDialog(
+          conflict
+            ? { kind: "pending", conflict }
+            : {
+                kind: "info",
+                title: "Envoi impossible",
+                message: getSendCampaignErrorMessage(err),
+              }
+        );
+      } finally {
+        setUploadingAttachment(false);
       }
+    },
+    [
+      templateId,
+      selected,
+      toIdsPayload,
+      attachmentAsset,
+      sendCampaign,
+      handleSend,
+      resetForm,
+    ]
+  );
 
-      const result = await sendCampaign({
-        templateId,
-        subGroupIds: subGroupIds.length ? subGroupIds : undefined,
-        ...(attachmentUrl ? { attachmentUrl } : {}),
-      }).unwrap();
-
-      await handleSend?.({
-        templateId,
-        groups: selected,
-        campaignId: result.campaignId,
-      });
-
-      setSelected([]);
-      setTemplateId(null);
-      setAttachmentAsset(null);
-    } finally {
-      setUploadingAttachment(false);
-    }
-  }, [
-    templateId,
-    selected,
-    toIdsPayload,
-    attachmentAsset,
-    sendCampaign,
-    handleSend,
-  ]);
+  const onSend = useCallback(() => submit(), [submit]);
 
   const onMarkAsAlreadySent = useCallback(async () => {
     if (!templateId) return;
@@ -385,6 +475,37 @@ export function NewEmail({ onClose, handleSend }: Props) {
           )}
         </View>
       </View>
+
+      <ConfirmDialog
+        open={dialog !== null}
+        title={
+          dialog?.kind === "pending"
+            ? "Sous-groupes déjà en vérification"
+            : (dialog?.title ?? "")
+        }
+        message={
+          dialog?.kind === "pending"
+            ? describePendingConflict(dialog.conflict)
+            : (dialog?.message ?? "")
+        }
+        // Sous-groupes en commun : « Approuver » relance sans eux.
+        confirmText={
+          dialog?.kind === "pending" && !dialog.conflict.allPending
+            ? "Approuver"
+            : "Fermer"
+        }
+        cancelText="Annuler"
+        hideCancel={dialog?.kind !== "pending" || dialog.conflict.allPending}
+        confirmFirst
+        lightButtons
+        onCancel={() => setDialog(null)}
+        onConfirm={async () => {
+          const approve =
+            dialog?.kind === "pending" && !dialog.conflict.allPending;
+          setDialog(null);
+          if (approve) await submit({ excludePendingOverlap: true });
+        }}
+      />
     </View>
   );
 }

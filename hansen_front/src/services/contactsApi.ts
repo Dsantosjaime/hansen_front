@@ -84,6 +84,63 @@ export const noteFilterOptions: SelectOption<NoteFilter>[] = Object.values(
   NoteFilter
 ).map((value) => ({ value, label: NOTE_FILTER_LABEL[value] }));
 
+/** Résultat de la vérification Bouncer (avant envoi de campagne). */
+export enum BouncerStatus {
+  DELIVERABLE = "DELIVERABLE",
+  RISKY = "RISKY",
+  UNDELIVERABLE = "UNDELIVERABLE",
+  UNKNOWN = "UNKNOWN",
+}
+
+export const BOUNCER_STATUS_LABEL: Record<BouncerStatus, string> = {
+  [BouncerStatus.DELIVERABLE]: "Valide",
+  [BouncerStatus.RISKY]: "Risqué",
+  [BouncerStatus.UNDELIVERABLE]: "Invalide",
+  [BouncerStatus.UNKNOWN]: "Inconnu",
+};
+
+/** Filtre « Bouncer Verif » : un statut, ou jamais vérifié. */
+export const BOUNCER_NEVER_CHECKED = "NONE" as const;
+export type BouncerStatusFilter = BouncerStatus | typeof BOUNCER_NEVER_CHECKED;
+
+export const bouncerStatusFilterOptions: SelectOption<BouncerStatusFilter>[] = [
+  ...Object.values(BouncerStatus).map((value) => ({
+    value,
+    label: BOUNCER_STATUS_LABEL[value],
+  })),
+  { value: BOUNCER_NEVER_CHECKED, label: "Jamais vérifié" },
+];
+
+/** Codes de raison du serveur (src/bouncer/bouncer-rules.ts). */
+const BOUNCER_REASON_LABEL: Record<string, string> = {
+  accepted_email: "Adresse confirmée",
+  invalid_email: "Syntaxe invalide",
+  invalid_domain: "Domaine inexistant",
+  rejected_email: "Adresse rejetée",
+  accept_all: "Catch-all (accepte tout)",
+  full_mailbox: "Boîte pleine",
+  disposable: "Adresse jetable",
+  low_deliverability: "Délivrabilité faible",
+  toxic: "Adresse toxique",
+  timeout: "Délai dépassé",
+  unsupported: "Fournisseur non pris en charge",
+  unknown: "Réponse inconnue",
+  dns_error: "Erreur DNS",
+  unavailable_smtp: "Serveur mail injoignable",
+};
+
+export function getBouncerReasonLabel(reason?: string | null): string {
+  if (!reason) return "";
+  return BOUNCER_REASON_LABEL[reason] ?? reason;
+}
+
+/** Raisons qui excluent l'adresse des envois (en plus de « Invalide »). */
+export const BOUNCER_EXCLUDING_REASONS = new Set([
+  "full_mailbox",
+  "disposable",
+  "toxic",
+]);
+
 export type Contact = {
   id: string;
   firstName: string;
@@ -112,6 +169,11 @@ export type Contact = {
   callOutcome?: CallOutcome | null;
   callNote?: string | null;
 
+  // --- Vérification Bouncer (lecture seule) ---
+  bouncerStatus?: BouncerStatus | null;
+  bouncerReason?: string | null;
+  bouncerCheckedAt?: string | null;
+
   createdAt?: string;
   updatedAt?: string;
 };
@@ -135,6 +197,7 @@ export type ContactsFilterArgs = {
   emailStatus?: ContactEmailStatus;
   callOutcome?: CallOutcome;
   callNote?: NoteFilter;
+  bouncerStatus?: BouncerStatusFilter;
   lastName?: string;
   firstName?: string;
   function?: string;
@@ -242,6 +305,10 @@ function sanitizeContactPayload<T extends Record<string, any>>(data: T) {
     lastContactDate,
     lastCallDate,
     search,
+    // Vérification Bouncer : écrite uniquement par le serveur.
+    bouncerStatus,
+    bouncerReason,
+    bouncerCheckedAt,
     ...rest
   } = data;
 

@@ -18,14 +18,148 @@ export type SendCampaignDto = {
   subGroupIds?: string[];
   attachmentUrl?: string;
   scheduledAt?: string;
+  /** Après « Approuver » : retirer les sous-groupes déjà en vérification. */
+  excludePendingOverlap?: boolean;
 };
 
-export type SendCampaignResult = {
-  campaignId: number;
-  listIds: number[];
-  scheduledAt: string | null;
-  recipientsLogged?: number;
+/**
+ * Réponse de l'envoi : envoyée tout de suite (aucune adresse à vérifier), ou en
+ * attente de la vérification Bouncer (envoi automatique à la fin).
+ */
+export type SendCampaignResult =
+  | {
+      outcome: "SENT";
+      campaignId: number;
+      tempListId?: number;
+      scheduledAt: string | null;
+      recipientsLogged?: number;
+      /** Hard bounces + adresses exclues par une vérification encore valable. */
+      excludedCount: number;
+    }
+  | {
+      outcome: "VERIFYING";
+      emailSendId: string;
+      recipientsCount: number;
+      toVerifyCount: number;
+      excludedCount: number;
+    };
+
+// --- Vérification des emails (sans campagne) ---
+
+export type VerifyEmailsDto = {
+  groupIds?: string[];
+  subGroupIds?: string[];
 };
+
+/** Répartition des contacts choisis (mêmes règles qu'avant une campagne). */
+export type VerifyEmailsCounts = {
+  total: number;
+  toVerify: number;
+  alreadyValid: number;
+  excluded: number;
+  hardBounce: number;
+  inProgress: number;
+};
+
+export type VerifyEmailsPreview = VerifyEmailsCounts & {
+  /** Crédits Bouncer restants (null : inconnu ou rien à vérifier). */
+  credits: number | null;
+};
+
+export type EmailVerificationStatus =
+  "VERIFYING" | "SENDING" | "SENT" | "DONE" | "FAILED";
+
+/** CAMPAIGN : avant l'envoi d'une campagne ; VERIFY_ONLY : bouton dédié. */
+export type EmailVerificationKind = "CAMPAIGN" | "VERIFY_ONLY";
+
+export type EmailVerification = {
+  id: string;
+  kind: EmailVerificationKind;
+  /** Objet de la campagne (vérification avant campagne). */
+  campaignSubject?: string | null;
+  status: EmailVerificationStatus;
+  failureReason?: string | null;
+  subGroups: { id: string; name: string; groupName: string }[];
+  toVerifyCount?: number | null;
+  stats?: {
+    deliverable: number;
+    risky: number;
+    undeliverable: number;
+    unknown: number;
+  } | null;
+  creditsUsed?: number | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export const EMAIL_VERIFICATION_STATUS_LABEL: Record<
+  EmailVerificationStatus,
+  string
+> = {
+  VERIFYING: "Vérification en cours",
+  SENDING: "Envoi de la campagne en cours",
+  SENT: "Terminée, campagne envoyée",
+  DONE: "Terminée",
+  FAILED: "Échec",
+};
+
+/** Statut d'une campagne en attente de vérification (EmailSend.status). */
+export const EMAIL_SEND_VERIFYING_STATUS = "Vérification Bouncer en cours";
+
+export type NamedSubGroup = { id: string; name: string };
+
+/** 409 : sous-groupes déjà en vérification Bouncer pour ce template. */
+export type PendingVerificationConflict = {
+  /** ALL_SUBGROUPS_PENDING : rien ne reste à envoyer. */
+  allPending: boolean;
+  pendingSubGroups: NamedSubGroup[];
+  remainingSubGroups: NamedSubGroup[];
+};
+
+export function getPendingVerificationConflict(
+  err: unknown
+): PendingVerificationConflict | null {
+  const e = err as {
+    status?: unknown;
+    data?: {
+      code?: unknown;
+      pendingSubGroups?: NamedSubGroup[];
+      remainingSubGroups?: NamedSubGroup[];
+    };
+  };
+  if (e?.status !== 409) return null;
+  const code = e.data?.code;
+  if (
+    code !== "CAMPAIGN_VERIFICATION_PENDING" &&
+    code !== "ALL_SUBGROUPS_PENDING"
+  ) {
+    return null;
+  }
+  return {
+    allPending: code === "ALL_SUBGROUPS_PENDING",
+    pendingSubGroups: e.data?.pendingSubGroups ?? [],
+    remainingSubGroups: e.data?.remainingSubGroups ?? [],
+  };
+}
+
+// Messages serveur en anglais (anciens) : traduits pour l'utilisateur.
+const SEND_ERROR_FR: Record<string, string> = {
+  "No new recipients for this template and selection.":
+    "Aucun nouveau destinataire pour ce template et cette sélection : ils l'ont déjà reçu.",
+  "Empty selection (no subGroups resolved).": "Aucun sous-groupe sélectionné.",
+};
+
+/** Message lisible d'une erreur d'envoi de campagne. */
+export function getSendCampaignErrorMessage(err: unknown): string {
+  const e = err as { status?: unknown; data?: { message?: unknown } };
+  const raw = e?.data?.message;
+  const message = Array.isArray(raw) ? raw.join(", ") : raw;
+  if (typeof message === "string" && message.trim()) {
+    return SEND_ERROR_FR[message] ?? message;
+  }
+  if (e?.status === "FETCH_ERROR") return "Serveur injoignable.";
+  return "Erreur inattendue lors de l'envoi.";
+}
 
 /**
  * ✅ NEW: DTO pour "marqué comme déjà envoyé" (sans envoi)
@@ -136,7 +270,13 @@ export type PaginatedEmailSends = {
 
 export const emailApi = createApi({
   reducerPath: "emailApi",
-  tagTypes: ["EmailTemplates", "EmailCampaigns", "EmailSync", "EmailHistory"],
+  tagTypes: [
+    "EmailTemplates",
+    "EmailCampaigns",
+    "EmailSync",
+    "EmailHistory",
+    "EmailVerifications",
+  ],
   baseQuery: baseQueryWithKeycloakRefresh,
   endpoints: (builder) => ({
     /**
@@ -212,7 +352,46 @@ export const emailApi = createApi({
         { type: "EmailHistory", id: "LIST" },
         { type: "EmailSync", id: "ANY" },
         { type: "EmailCampaigns", id: "LIST" },
+        { type: "EmailVerifications", id: "LIST" },
       ],
+    }),
+
+    /** POST /emails/bouncer/verify/preview : aucun appel payant. */
+    previewEmailVerification: builder.mutation<
+      VerifyEmailsPreview,
+      VerifyEmailsDto
+    >({
+      query: (body) => ({
+        url: "/emails/bouncer/verify/preview",
+        method: "POST",
+        body,
+      }),
+    }),
+
+    /** POST /emails/bouncer/verify : lance la vérification Bouncer. */
+    startEmailVerification: builder.mutation<
+      VerifyEmailsCounts & { verificationId: string },
+      VerifyEmailsDto
+    >({
+      query: (body) => ({
+        url: "/emails/bouncer/verify",
+        method: "POST",
+        body,
+      }),
+      invalidatesTags: [{ type: "EmailVerifications", id: "LIST" }],
+    }),
+
+    /** GET /emails/bouncer/verifications (kind absent : toutes) : vérifications seules récentes. */
+    getEmailVerifications: builder.query<
+      EmailVerification[],
+      { limit?: number; kind?: EmailVerificationKind } | void
+    >({
+      query: (arg) => ({
+        url: "/emails/bouncer/verifications",
+        method: "GET",
+        params: arg ?? undefined,
+      }),
+      providesTags: [{ type: "EmailVerifications", id: "LIST" }],
     }),
 
     /**
@@ -318,4 +497,7 @@ export const {
   useResyncMarketingAllSubGroupsMutation,
   useBulkSyncContactsToSubGroupListMutation,
   useGetContactEmailsQuery,
+  usePreviewEmailVerificationMutation,
+  useStartEmailVerificationMutation,
+  useGetEmailVerificationsQuery,
 } = emailApi;

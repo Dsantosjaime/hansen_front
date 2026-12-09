@@ -18,6 +18,8 @@ export type ConfirmDialogProps = {
   confirmFirst?: boolean;
   /** Deux boutons fond blanc, texte couleur principale du thème. */
   lightButtons?: boolean;
+  /** Un seul bouton (confirmText), pour un simple message à fermer. */
+  hideCancel?: boolean;
 };
 
 export function ConfirmDialog({
@@ -31,6 +33,7 @@ export function ConfirmDialog({
   danger = true,
   confirmFirst = false,
   lightButtons = false,
+  hideCancel = false,
 }: ConfirmDialogProps) {
   const backgroundSecond = useThemeColor({}, "backgroundSecond");
   const text = useThemeColor({ dark: "#F9FAFB" }, "text");
@@ -118,8 +121,14 @@ export function ConfirmDialog({
           <Text style={[styles.message, { color: muted }]}>{message}</Text>
 
           <View style={styles.actions}>
-            {confirmFirst ? confirmButton : cancelButton}
-            {confirmFirst ? cancelButton : confirmButton}
+            {hideCancel ? (
+              confirmButton
+            ) : (
+              <>
+                {confirmFirst ? confirmButton : cancelButton}
+                {confirmFirst ? cancelButton : confirmButton}
+              </>
+            )}
           </View>
         </View>
       </View>
