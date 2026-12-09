@@ -29,6 +29,13 @@ import {
   EmailConflict,
   getEmailConflict,
   NOTE_FILTER_LABEL,
+  BOUNCER_EXCLUDING_REASONS,
+  BOUNCER_NEVER_CHECKED,
+  BOUNCER_STATUS_LABEL,
+  BouncerStatus,
+  type BouncerStatusFilter,
+  bouncerStatusFilterOptions,
+  getBouncerReasonLabel,
   NoteFilter,
   noteFilterOptions,
   Status,
@@ -734,6 +741,8 @@ export default function ContactsScreen() {
   const [callOutcomeFilter, setCallOutcomeFilter] =
     useState<CallOutcome | null>(null);
   const [noteFilter, setNoteFilter] = useState<NoteFilter | null>(null);
+  const [bouncerFilter, setBouncerFilter] =
+    useState<BouncerStatusFilter | null>(null);
   const [gridMode, setGridModeState] = useState<GridMode>(readStoredGridMode);
   const [columnSearch, setColumnSearch] = useState<ColumnSearchState>({});
   const [searchModal, setSearchModal] = useState<SearchModalState>({
@@ -762,6 +771,7 @@ export default function ContactsScreen() {
       emailStatus: emailStatusFilter ?? undefined,
       callOutcome: callOutcomeFilter ?? undefined,
       callNote: noteFilter ?? undefined,
+      bouncerStatus: bouncerFilter ?? undefined,
       ...debouncedColumnSearch,
     };
   }, [
@@ -772,6 +782,7 @@ export default function ContactsScreen() {
     emailStatusFilter,
     callOutcomeFilter,
     noteFilter,
+    bouncerFilter,
     debouncedColumnSearch,
   ]);
   const filterKey = useMemo(
@@ -1014,6 +1025,7 @@ export default function ContactsScreen() {
     emailStatusFilter,
     callOutcomeFilter,
     noteFilter,
+    bouncerFilter,
     columnSearch,
   ]);
 
@@ -1036,6 +1048,14 @@ export default function ContactsScreen() {
       text("Fonction", columnSearch.function);
       text("Raison", columnSearch.emailStatusReason);
       text("Dernier Email", columnSearch.lastEmail);
+      if (bouncerFilter)
+        labels.push(
+          `Bouncer: ${
+            bouncerFilter === BOUNCER_NEVER_CHECKED
+              ? "Jamais vérifié"
+              : BOUNCER_STATUS_LABEL[bouncerFilter]
+          }`
+        );
     } else {
       if (callOutcomeFilter)
         labels.push(`Résultat: ${CALL_OUTCOME_LABEL[callOutcomeFilter]}`);
@@ -1048,6 +1068,7 @@ export default function ContactsScreen() {
     emailStatusFilter,
     callOutcomeFilter,
     noteFilter,
+    bouncerFilter,
     columnSearch.function,
     columnSearch.emailStatusReason,
     columnSearch.lastEmail,
@@ -1057,6 +1078,7 @@ export default function ContactsScreen() {
     if (gridMode === "call") {
       setStatusFilter(null);
       setEmailStatusFilter(null);
+      setBouncerFilter(null);
       setColumnSearch((prev) => ({
         ...prev,
         function: "",
@@ -1290,6 +1312,18 @@ export default function ContactsScreen() {
     },
     []
   );
+
+  // Bouncer : rouge = invalide, orange = risqué exclu des envois
+  // (boîte pleine, jetable, toxique). Catch-all et inconnu : pas de couleur.
+  const getBouncerCellStyle = useCallback((c: Contact) => {
+    if (c.bouncerStatus === BouncerStatus.UNDELIVERABLE) {
+      return styles.emailStatusErrorBg;
+    }
+    if (c.bouncerReason && BOUNCER_EXCLUDING_REASONS.has(c.bouncerReason)) {
+      return styles.emailStatusWarningBg;
+    }
+    return null;
+  }, []);
 
   const buildUpdatePayload = useCallback((row: Contact) => {
     return {
@@ -1584,6 +1618,63 @@ export default function ContactsScreen() {
         ),
       },
 
+      // Vérification Bouncer (lecture seule, écrite avant chaque campagne).
+      {
+        accessorKey: "bouncerStatus",
+        header: () => (
+          <View style={styles.statusHeader}>
+            <Text style={styles.statusHeaderText} numberOfLines={1}>
+              Bouncer Verif
+            </Text>
+            <OptionHeaderFilterButton<BouncerStatusFilter>
+              value={bouncerFilter}
+              onChange={setBouncerFilter}
+              options={bouncerStatusFilterOptions}
+              subject="la vérification Bouncer"
+              disabled={actionsBusy}
+            />
+          </View>
+        ),
+        enableSorting: false,
+        meta: {
+          width: 190,
+          cellContainerStyle: ({ row }) =>
+            getBouncerCellStyle(row as Contact),
+        },
+        cell: ({ row }) => {
+          const c = row.original;
+          if (!c.bouncerStatus) return null;
+          const date = formatDateFR(c.bouncerCheckedAt);
+          return (
+            <Text style={styles.cellText} numberOfLines={1}>
+              {BOUNCER_STATUS_LABEL[c.bouncerStatus] ?? c.bouncerStatus}
+              {date ? ` (${date})` : ""}
+            </Text>
+          );
+        },
+      },
+      {
+        accessorKey: "bouncerReason",
+        header: "Raison rejet",
+        enableSorting: false,
+        meta: {
+          width: 200,
+          cellContainerStyle: ({ row }) =>
+            getBouncerCellStyle(row as Contact),
+        },
+        cell: ({ row }) => {
+          const c = row.original;
+          // Adresse valide : pas de raison à afficher.
+          if (!c.bouncerStatus || c.bouncerStatus === BouncerStatus.DELIVERABLE)
+            return null;
+          return (
+            <Text style={styles.cellText} numberOfLines={1}>
+              {getBouncerReasonLabel(c.bouncerReason)}
+            </Text>
+          );
+        },
+      },
+
       {
         accessorKey: "status",
         header: () => (
@@ -1759,9 +1850,11 @@ export default function ContactsScreen() {
       columnSearch.lastEmail,
       columnSearch.lastName,
       columnSearch.phoneNumberFirst,
+      bouncerFilter,
       canRefresh,
       emailStatusFilter,
       fetchingIds,
+      getBouncerCellStyle,
       formatDateFR,
       getEmailStatusCellStyle,
       getEmailStatusLabel,
