@@ -30,6 +30,7 @@ import {
 } from "@/services/todoApi";
 import { useGetContactEmailsQuery } from "@/services/emailApi";
 import { formatPhoneDisplay } from "@/utils/phone";
+import { withNoteDate } from "@/utils/callNote";
 import { useGetGroupsQuery } from "@/services/groupsApi";
 import type { SelectOption } from "../ui/select.types";
 
@@ -180,6 +181,10 @@ export function ContactInfos({
 
   // Dernier payload envoyé (ou chargé) : l'auto-save ne part que s'il diffère.
   const lastSavedKeyRef = useRef<string>("");
+
+  // Note datée : contenu au moment où l'utilisateur entre dans le champ ; à la
+  // sortie, le texte ajouté à la fin est préfixé par la date (utils/callNote).
+  const noteAtFocusRef = useRef<string>("");
 
   // Resync quand le parent ouvre un autre contact (édition), ou change le
   // groupe / sous-groupe de la barre d'outils (création, pour le pré-remplissage).
@@ -688,6 +693,18 @@ export function ContactInfos({
             <TextInput
               value={draft.callNote}
               onChangeText={(v) => setDraft((d) => ({ ...d, callNote: v }))}
+              onFocus={() => {
+                noteAtFocusRef.current = draft.callNote;
+              }}
+              onBlur={() =>
+                setDraft((d) => {
+                  const dated = withNoteDate(
+                    noteAtFocusRef.current,
+                    d.callNote
+                  );
+                  return dated === d.callNote ? d : { ...d, callNote: dated };
+                })
+              }
               multiline
               maxLength={CALL_NOTE_MAX_LENGTH}
               style={[

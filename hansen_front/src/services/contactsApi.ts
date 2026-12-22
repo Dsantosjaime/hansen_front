@@ -52,6 +52,7 @@ export enum CallOutcome {
   NO_FOLLOW_UP = "NO_FOLLOW_UP",
   MEETING = "MEETING",
   PROJECT = "PROJECT",
+  MAIL_RAP = "MAIL_RAP",
   MAIL_RAP_HM = "MAIL_RAP_HM",
   MAIL_HM = "MAIL_HM",
 }
@@ -60,6 +61,7 @@ export const CALL_OUTCOME_LABEL: Record<CallOutcome, string> = {
   [CallOutcome.NO_FOLLOW_UP]: "Aucune suite",
   [CallOutcome.MEETING]: "RDV",
   [CallOutcome.PROJECT]: "Projet",
+  [CallOutcome.MAIL_RAP]: "Mail RAP",
   [CallOutcome.MAIL_RAP_HM]: "Mail RAP-HM",
   [CallOutcome.MAIL_HM]: "Mail HM",
 };
