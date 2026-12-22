@@ -10,6 +10,7 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { CallDatesCell } from "@/components/contacts/CallDatesCell";
 import { NoteCell } from "@/components/contacts/NoteCell";
 import { formatPhoneDisplay } from "@/utils/phone";
+import { withNoteDate } from "@/utils/callNote";
 import type { SelectOption } from "@/components/ui/select.types";
 import { useThemeColor } from "@/hooks/use-theme-color";
 import {
@@ -926,6 +927,13 @@ export default function ContactsScreen() {
     }
   }, [groups, groupId, groupsReady, selectGroup]);
 
+  // Mode Call : colonne « Sous-groupe » (nom depuis la liste des groupes).
+  const subGroupNameById = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const g of groups) for (const sg of g.subGroups ?? []) m.set(sg.id, sg.name);
+    return m;
+  }, [groups]);
+
   const groupOptions = useMemo<SelectOption<string>[]>(
     () => groups.map((g) => ({ value: g.id, label: g.name })),
     [groups]
@@ -1402,9 +1410,15 @@ export default function ContactsScreen() {
     [updateContactInline]
   );
 
+  // Texte ajouté à la fin de la note : préfixé par la date du jour.
   const saveCallNote = useCallback(
-    (contact: Contact, callNote: string | null) =>
-      updateContactInline({ id: contact.id, data: { callNote } }).unwrap(),
+    (contact: Contact, next: string | null) => {
+      const dated = next === null ? null : withNoteDate(contact.callNote, next);
+      return updateContactInline({
+        id: contact.id,
+        data: { callNote: dated?.trim() ? dated : null },
+      }).unwrap();
+    },
     [updateContactInline]
   );
 
@@ -1893,6 +1907,18 @@ export default function ContactsScreen() {
       shared("__select__"),
       shared("lastName"),
       shared("firstName"),
+      {
+        id: "subGroup",
+        header: "Sous-groupe",
+        enableSorting: false,
+        accessorFn: (row) => subGroupNameById.get(row.subGroupId) ?? "",
+        meta: { width: 160 },
+        cell: (info) => (
+          <Text style={styles.cellText} numberOfLines={1}>
+            {String(info.getValue() ?? "")}
+          </Text>
+        ),
+      },
       shared("phoneNumberFirst"),
       {
         id: "phoneNumberSecond",
@@ -1994,6 +2020,7 @@ export default function ContactsScreen() {
     normalColumns,
     saveCallDates,
     saveCallNote,
+    subGroupNameById,
   ]);
 
   const columns = gridMode === "call" ? callColumns : normalColumns;
