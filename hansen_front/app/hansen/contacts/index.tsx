@@ -9,6 +9,7 @@ import { Select } from "@/components/ui/Select";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { CallDatesCell } from "@/components/contacts/CallDatesCell";
 import { NoteCell } from "@/components/contacts/NoteCell";
+import { TransactionalEmailDialog } from "@/components/emails/TransactionalEmailDialog";
 import { formatPhoneDisplay } from "@/utils/phone";
 import { withNoteDate } from "@/utils/callNote";
 import type { SelectOption } from "@/components/ui/select.types";
@@ -1381,6 +1382,8 @@ export default function ContactsScreen() {
   const [addContactCall] = useAddContactCallMutation();
   // Contacts dont l'appel (bouton téléphone) est en cours d'enregistrement.
   const [callingIds, setCallingIds] = useState<Set<string>>(() => new Set());
+  // Email transactionnel : contact destinataire (fenêtre ouverte).
+  const [emailTarget, setEmailTarget] = useState<Contact | null>(null);
 
   const registerCall = useCallback(
     async (contact: Contact) => {
@@ -1786,7 +1789,7 @@ export default function ContactsScreen() {
           </View>
         ),
         enableSorting: false,
-        meta: { width: gridMode === "call" ? 96 : 64 },
+        meta: { width: gridMode === "call" ? 124 : 64 },
         cell: ({ row }) => (
           <View style={styles.rowActions}>
             {gridMode === "call" ? (
@@ -1811,6 +1814,26 @@ export default function ContactsScreen() {
                 accessibilityLabel="Enregistrer un appel aujourd'hui"
               >
                 <Ionicons name="call-outline" size={16} color="#1F536E" />
+              </Pressable>
+            ) : null}
+
+            {gridMode === "call" ? (
+              <Pressable
+                onPress={() => setEmailTarget(row.original)}
+                disabled={actionsBusy}
+                hitSlop={8}
+                style={({ pressed }) => ({
+                  width: 26,
+                  height: 26,
+                  borderRadius: 8,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  opacity: actionsBusy ? 0.4 : pressed ? 0.7 : 1,
+                })}
+                accessibilityRole="button"
+                accessibilityLabel="Envoyer un email"
+              >
+                <Ionicons name="mail-outline" size={16} color="#1F536E" />
               </Pressable>
             ) : null}
 
@@ -2182,6 +2205,17 @@ export default function ContactsScreen() {
           </View>
         </View>
       </View>
+
+      <TransactionalEmailDialog
+        contact={emailTarget}
+        onClose={() => setEmailTarget(null)}
+        onSent={(c) =>
+          showInfo({
+            title: "Email envoyé",
+            message: `Email envoyé à ${c.email}. Suivi dans Email › Individuelle.`,
+          })
+        }
+      />
 
       <ConfirmDialog
         open={gridEmailConflict !== null}

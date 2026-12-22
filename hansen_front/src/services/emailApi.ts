@@ -103,6 +103,77 @@ export const EMAIL_VERIFICATION_STATUS_LABEL: Record<
   FAILED: "Échec",
 };
 
+// --- Email transactionnel (mode Call) ---
+
+export type TransactionalEmailStatus =
+  | "SENT"
+  | "DELIVERED"
+  | "OPENED"
+  | "CLICKED"
+  | "SOFT_BOUNCE"
+  | "HARD_BOUNCE"
+  | "BLOCKED"
+  | "SPAM"
+  | "UNSUBSCRIBED";
+
+export const TRANSACTIONAL_STATUS_LABEL: Record<
+  TransactionalEmailStatus,
+  string
+> = {
+  SENT: "Envoyé",
+  DELIVERED: "Délivré",
+  OPENED: "Ouvert",
+  CLICKED: "Cliqué",
+  SOFT_BOUNCE: "Soft bounce",
+  HARD_BOUNCE: "Hard bounce",
+  BLOCKED: "Bloqué",
+  SPAM: "Spam",
+  UNSUBSCRIBED: "Désabonné",
+};
+
+/** Statuts en échec (affichés en rouge). */
+export const TRANSACTIONAL_FAILED_STATUSES = new Set<TransactionalEmailStatus>([
+  "SOFT_BOUNCE",
+  "HARD_BOUNCE",
+  "BLOCKED",
+  "SPAM",
+  "UNSUBSCRIBED",
+]);
+
+export type TransactionalEmail = {
+  id: string;
+  contactId: string;
+  email: string;
+  contactFirstName: string;
+  contactLastName: string;
+  groupName: string;
+  subGroupName: string;
+  templateId: number;
+  templateName: string;
+  subject: string;
+  senderEmail: string;
+  senderName: string;
+  status: TransactionalEmailStatus;
+  statusReason?: string | null;
+  sentAt: string;
+  deliveredAt?: string | null;
+  openedAt?: string | null;
+  clickedAt?: string | null;
+  bouncedAt?: string | null;
+};
+
+export type TransactionalEmailDto = { contactId: string; templateId: number };
+
+export type TransactionalEmailPreview = {
+  subject: string;
+  htmlContent: string;
+  to: { email: string; name: string };
+  /** Envoi impossible d'avance : hard_bounce ou raison Bouncer. */
+  blockedReason: string | null;
+  /** L'adresse sera vérifiée par Bouncer à l'envoi (1 crédit). */
+  needsVerification: boolean;
+};
+
 /** Statut d'une campagne en attente de vérification (EmailSend.status). */
 export const EMAIL_SEND_VERIFYING_STATUS = "Vérification Bouncer en cours";
 
@@ -276,6 +347,7 @@ export const emailApi = createApi({
     "EmailSync",
     "EmailHistory",
     "EmailVerifications",
+    "TransactionalEmails",
   ],
   baseQuery: baseQueryWithKeycloakRefresh,
   endpoints: (builder) => ({
@@ -354,6 +426,49 @@ export const emailApi = createApi({
         { type: "EmailCampaigns", id: "LIST" },
         { type: "EmailVerifications", id: "LIST" },
       ],
+    }),
+
+    /** GET /emails/transactional/templates : templates tagués « transactionnel ». */
+    getTransactionalTemplates: builder.query<EmailTemplate[], void>({
+      query: () => ({ url: "/emails/transactional/templates", method: "GET" }),
+    }),
+
+    /** POST /emails/transactional/preview : aucun envoi, aucun appel Bouncer. */
+    previewTransactionalEmail: builder.mutation<
+      TransactionalEmailPreview,
+      TransactionalEmailDto
+    >({
+      query: (body) => ({
+        url: "/emails/transactional/preview",
+        method: "POST",
+        body,
+      }),
+    }),
+
+    /** POST /emails/transactional/send */
+    sendTransactionalEmail: builder.mutation<
+      TransactionalEmail,
+      TransactionalEmailDto
+    >({
+      query: (body) => ({
+        url: "/emails/transactional/send",
+        method: "POST",
+        body,
+      }),
+      invalidatesTags: [{ type: "TransactionalEmails", id: "LIST" }],
+    }),
+
+    /** GET /emails/transactional : historique, plus récents d'abord. */
+    getTransactionalEmails: builder.query<
+      { items: TransactionalEmail[]; total: number },
+      { limit?: number; offset?: number } | void
+    >({
+      query: (arg) => ({
+        url: "/emails/transactional",
+        method: "GET",
+        params: arg ?? undefined,
+      }),
+      providesTags: [{ type: "TransactionalEmails", id: "LIST" }],
     }),
 
     /** POST /emails/bouncer/verify/preview : aucun appel payant. */
@@ -500,4 +615,8 @@ export const {
   usePreviewEmailVerificationMutation,
   useStartEmailVerificationMutation,
   useGetEmailVerificationsQuery,
+  useGetTransactionalTemplatesQuery,
+  usePreviewTransactionalEmailMutation,
+  useSendTransactionalEmailMutation,
+  useGetTransactionalEmailsQuery,
 } = emailApi;
