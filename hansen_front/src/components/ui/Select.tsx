@@ -8,6 +8,9 @@ function toKey(v: string | number) {
 
 const ITEM_HEIGHT_PX = 38;
 const MAX_VISIBLE_ITEMS = 10;
+// Radix crée chaque option, même liste fermée (pour afficher le libellé choisi) :
+// au-delà, on n'en crée que les premières qui correspondent à la recherche.
+const MAX_RENDERED_OPTIONS = 200;
 const SELECT_PORTAL_Z_INDEX = 999999;
 
 export function Select<T extends string | number>({
@@ -45,30 +48,25 @@ export function Select<T extends string | number>({
     return m;
   }, [options]);
 
-  const visibility = useMemo(() => {
-    const visible = new Map<string, boolean>();
+  // Options créées : les premières correspondant à la recherche (toutes si la
+  // liste est courte), plus l'option choisie, masquée si elle n'en fait pas
+  // partie (Radix en a besoin pour afficher son libellé dans le bouton).
+  const { shown, hiddenSelected, matchCount } = useMemo(() => {
+    const matches =
+      searchable && queryNorm.length > 0
+        ? options.filter((opt) => opt.label.toLowerCase().includes(queryNorm))
+        : options;
+    const shown = matches.slice(0, MAX_RENDERED_OPTIONS);
+    const selectedShown =
+      !selectedKey || shown.some((opt) => toKey(opt.value) === selectedKey);
+    const hiddenSelected = selectedShown
+      ? null
+      : (options.find((opt) => toKey(opt.value) === selectedKey) ?? null);
+    return { shown, hiddenSelected, matchCount: matches.length };
+  }, [options, queryNorm, searchable, selectedKey]);
 
-    if (!searchable || queryNorm.length === 0) {
-      for (const opt of options) visible.set(toKey(opt.value), true);
-      return visible;
-    }
-
-    for (const opt of options) {
-      visible.set(
-        toKey(opt.value),
-        opt.label.toLowerCase().includes(queryNorm)
-      );
-    }
-    return visible;
-  }, [options, queryNorm, searchable]);
-
-  const visibleCount = useMemo(() => {
-    let count = 0;
-    for (const opt of options) {
-      if (visibility.get(toKey(opt.value))) count++;
-    }
-    return count;
-  }, [options, visibility]);
+  const truncatedCount = matchCount - shown.length;
+  const visibleCount = shown.length;
 
   useEffect(() => {
     if (!open || !searchable) return;
@@ -187,9 +185,13 @@ export function Select<T extends string | number>({
                   maxHeight: ITEM_HEIGHT_PX * MAX_VISIBLE_ITEMS + 16,
                 }}
               >
-                {options.map((opt) => {
+                {[
+                  ...shown.map((opt) => ({ opt, isVisible: true })),
+                  ...(hiddenSelected
+                    ? [{ opt: hiddenSelected, isVisible: false }]
+                    : []),
+                ].map(({ opt, isVisible }) => {
                   const key = toKey(opt.value);
-                  const isVisible = visibility.get(key) ?? true;
 
                   return (
                     <SelectPrimitive.Item
@@ -222,6 +224,16 @@ export function Select<T extends string | number>({
                 {searchable && queryNorm.length > 0 && visibleCount === 0 ? (
                   <div style={{ padding: 10, opacity: 0.7, fontWeight: 600 }}>
                     Aucun résultat
+                  </div>
+                ) : null}
+
+                {truncatedCount > 0 ? (
+                  <div style={{ padding: 10, opacity: 0.7, fontWeight: 600 }}>
+                    {`${truncatedCount.toLocaleString("fr-FR")} autre${
+                      truncatedCount > 1 ? "s" : ""
+                    } résultat${truncatedCount > 1 ? "s" : ""}${
+                      searchable ? " : affinez la recherche" : ""
+                    }`}
                   </div>
                 ) : null}
               </SelectPrimitive.Viewport>
