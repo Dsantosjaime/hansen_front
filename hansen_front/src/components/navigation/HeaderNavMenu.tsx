@@ -38,8 +38,11 @@ export const HeaderNavMenu = memo(function HeaderNavMenu() {
       {
         key: "email",
         label: "Email",
-        type: "link",
-        href: "/hansen/email",
+        type: "dropdown",
+        items: [
+          { label: "Campagne", href: "/hansen/email" },
+          { label: "Individuelle", href: "/hansen/email/transactional" },
+        ],
       },
       {
         key: "plugin",
